@@ -16,6 +16,7 @@ test('a checkpoint writes the ignore file whenever it is missing, and never repl
     execFileSync('git', ['-C', dir, 'init', '-q', '-b', 'main']);
     mkdirSync(join(dir, 'main'));
     writeFileSync(join(dir, 'main', 'a.jsonl'), '{}\n'); writeFileSync(join(dir, 'usage.jsonl'), '{}\n'); writeFileSync(join(dir, 'memory.html'), '<p>');
+    mkdirSync(join(dir, '.backtrack')); writeFileSync(join(dir, '.backtrack', 'snapshot.json.gz'), 'private archive');
     await checkpoint(dir);
     assert.deepEqual(tracked(dir), ['.gitignore', 'main/a.jsonl']);
     writeFileSync(join(dir, '.gitignore'), '/mine/\n');

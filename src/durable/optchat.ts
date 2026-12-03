@@ -264,7 +264,7 @@ export function optchat({ memory, conversation: id = ROOT_CONVERSATION_ID, promp
       name: 'optchat',
       tools,
       sections: [section('optchat', ({ conversationId }) => conversationId === id ? text : childPrompt, { tag: false })],
-      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { decline: true } : undefined })],
+      hooks: [hook(GenerationTask, { beforeRequest, beforeProviderRequest }), hook(ToolTask, { afterTool }), hook(CompactionTask, { beforeCompact: (_compaction, api) => api.conversationId === id ? { kind: 'decline' } : undefined })],
       tasks: [Remember],
     }),
     /** The first input of a child conversation that sees OptChat's memory as the conversation's next request would: the view (with

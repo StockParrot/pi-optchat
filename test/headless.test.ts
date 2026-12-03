@@ -80,6 +80,8 @@ test('a headless run without a binding or --optchat-profile is plain Pi: it answ
   for (const mode of ['print', 'rpc'] as const) {
     const pi = await headless(mode);
     try {
+      await pi.ask('/backtrack');
+      assert.match(pi.notes.at(-1) ?? '', /Choose an OptChat profile first/);
       assert.equal(await pi.ask('Say OK'), 'OK to: Say OK', `${mode}: the prompt reaches the model`);
       assert.deepEqual(pi.errors, []);
       assert.deepEqual(pi.bindings(), [], `${mode}: the session stays unbound`);
@@ -96,7 +98,7 @@ test('--optchat-profile still opens that profile headlessly', async () => {
     assert.match(await pi.ask('Say OK') ?? '', /^OK to: <chat>[^]*Say OK$/, 'the prompt runs with the OptChat view');
     assert.deepEqual(pi.errors, []);
     assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
-    assert.match(pi.sent[0], /You are OptChat/);
+    assert.match(pi.sent[0], /You are OptChat\/work, an AI agent/);
   } finally { await pi.close(); }
 });
 
@@ -125,7 +127,7 @@ test('in an RPC host (Pi Web), /optchat profile <name> as the first message bind
     await pi.ask('/optchat profile work');
     assert.deepEqual(pi.bindings(), [{ name: 'work' }]);
     assert.match(await pi.ask('Say OK') ?? '', /^OK to: <chat>[^]*Say OK$/, 'the next prompt runs with the OptChat view');
-    assert.match(pi.sent[0], /You are OptChat/);
+    assert.match(pi.sent[0], /You are OptChat\/work, an AI agent/);
     await pi.ask('/optchat profile personal');
     assert.deepEqual(pi.bindings(), [{ name: 'work' }], 'a session with messages keeps its profile');
     assert.match(pi.notes.at(-1) ?? '', /^Run \/optchat profile personal as the first message of a new session/);
@@ -155,7 +157,7 @@ test('the model gets the system prompt Pi has now, with sections extensions load
   const pi = await headless('print', { flag: 'work', later });
   try {
     await pi.ask('Say OK');
-    assert.match(pi.sent[0], /You are OptChat/);
+    assert.match(pi.sent[0], /You are OptChat\/work, an AI agent/);
     assert.match(pi.sent[0], /SECTION-FROM-LATER-EXTENSION/);
   } finally { await pi.close(); }
 });

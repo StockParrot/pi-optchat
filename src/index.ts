@@ -24,6 +24,7 @@ import { isActiveRun, isHandingOff, type RunInfo } from './runs.ts';
 import { exportBrowser } from './browser.ts';
 import { Inbox } from './inbox.ts';
 import { checkpoint } from './checkpoint.ts';
+import { prepareBacktrack, recoverBacktrack, restoreBacktrack, snapshotBacktrack } from './backtrack.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
@@ -229,7 +230,7 @@ export default function optchat(pi: ExtensionAPI) {
     reports = [...reports.filter(r => r.batch !== batch), ...texts.length ? [{ text: texts.join('\n\n'), count: texts.length, batch }] : []];
     saveReports();
   };
-  const stop = async () => {
+  const stop = async (beforeUnlock?: () => void) => {
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
@@ -244,6 +245,9 @@ export default function optchat(pi: ExtensionAPI) {
       await old.children.close(); flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints;
+      // A rewind replaces files only after every writer has closed, but while
+      // this process still owns the profile lock. Shutdown must not flush later.
+      beforeUnlock?.();
     } finally {
       await old.memory.close(); await old.unlock(); active = undefined;
       run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
@@ -291,6 +295,7 @@ export default function optchat(pi: ExtensionAPI) {
     const unlock = await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
     let openingMemory: Memory | undefined;
     try {
+      recoverBacktrack(dir);
       const config = loadConfig(dir);
       const sessionId = ctx.sessionManager.getSessionId();
       const usage = new UsageLedger(dir);
@@ -434,7 +439,7 @@ export default function optchat(pi: ExtensionAPI) {
     for (const ms of [0, 250, 1000]) setTimeout(() => title.reapply(), ms).unref();
   });
   pi.on('session_info_changed', () => title.reapply()); // Pi retitles the tab on session renames, just before this.
-  pi.on('session_shutdown', stop);
+  pi.on('session_shutdown', () => stop());
   // Pi shows nothing when a switch is cancelled, so say why and what lets it through.
   const blockSwitch = (command: string, ctx: ExtensionContext) => {
     const children = active?.children, runs = children?.active ? children.ids.flatMap(id => children.live(id)?.info ?? []) : [];
@@ -487,7 +492,14 @@ export default function optchat(pi: ExtensionAPI) {
     }
     if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
     if (event.source !== 'extension') {
-      try { active.inbox.record(event.text, event.streamingBehavior !== undefined); }
+      try {
+        // Capture before journaling this arrival. Otherwise recovery would put
+        // the very message being undone straight back into the restored memory.
+        await recovery;
+        flush();
+        snapshotBacktrack(active.dir, event.text, active.children.active);
+        active.inbox.record(event.text, event.streamingBehavior !== undefined);
+      }
       catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
     }
     return { action: 'continue' };
@@ -503,7 +515,7 @@ export default function optchat(pi: ExtensionAPI) {
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
     syncSearch(a.config);
-    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
+    event.systemPromptOptions.customPrompt = allowSearch(`${MASTER(a.name)}\n\n${modelsHint(a.config.subagent)}\n\n${VIEW_DOC}${a.config.previousExchange ? CONTINUITY : ''}${a.config.memorySearch ? SEARCH_DOC : ''}`, a.config.memorySearch);
     event.systemPromptOptions.sections.instructions = `${readInstructions(a.dir)}\n\n${IMPORT_GUIDANCE}`;
     refreshContextFiles(event.systemPromptOptions);
   });
@@ -822,6 +834,40 @@ export default function optchat(pi: ExtensionAPI) {
   };
   /** A connected window, whether its agent runs in the owner (`remote`) or here (`rpcWindow`). */
   const window = (): { complete(ctx: ExtensionCommandContext): Promise<void>; tell(text: string): Promise<void> } | undefined => rpcWindow ?? remote;
+  pi.registerCommand('backtrack', {
+    description: 'Undo the last 1–3 user messages and restore the main profile and its memory',
+    getArgumentCompletions: prefix => ['1', '2', '3'].filter(value => value.startsWith(prefix)).map(value => ({ value, label: value })),
+    handler: async (args, ctx) => {
+      let replacing = false;
+      try {
+        if (remote || rpcWindow || joined) throw new Error('Use /backtrack in the original main profile window.');
+        const a = required();
+        if (ctx.mode !== 'tui') throw new Error('/backtrack requires the main interactive Pi window.');
+        await recovery;
+        if (!ctx.isIdle() || ctx.hasPendingMessages() || a.children.active || importing || pendingImport(a.dir) || inspectorController)
+          throw new Error('Stop the main run, finish or stop subagents, and close imports/inspectors before /backtrack.');
+        const argument = args.trim();
+        if (argument && !/^[123]$/.test(argument)) throw new Error('Use /backtrack [1|2|3].');
+        const plan = prepareBacktrack(a.dir, argument ? Number(argument) : 1);
+        replacing = true;
+        await stop(() => restoreBacktrack(a.dir, plan));
+        // A fresh Pi session also removes previousExchange and tool messages
+        // from context; restoring the files alone would leave that back door.
+        fault = 'Memory restored. Start /new or restart Pi before continuing.';
+        const next = await ctx.newSession({
+          setup: async manager => { manager.appendCustomEntry(binding, { name: a.name }); },
+          withSession: async fresh => {
+            fresh.ui.setEditorText(plan.snapshot.input);
+            fresh.ui.notify(`Backtracked ${argument || 1} user message(s) in ${a.name}. The discarded input is in the editor, not sent. File edits and external actions are unchanged.`, 'info');
+          },
+        });
+        if (next.cancelled) throw new Error(fault);
+      } catch (error) {
+        if (replacing && !active) fault = errorText(error);
+        ctx.ui.notify(errorText(error), 'error');
+      }
+    },
+  });
   pi.registerCommand('complete', { description: 'End this connected conversation and hand off to the main agent', handler: async (_args, ctx) => {
     const open = window();
     if (!open) { ctx.ui.notify('/complete is for connected subagent windows.', 'info'); return; }

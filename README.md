@@ -68,8 +68,33 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 | `/optchat instructions` | Edit this profile's `AGENTS.md`. |
 | `/optchat browse` | Open a readable snapshot of memory: the shape of what the model sees, summaries you can open down to the original messages, and search that shows where each message is folded. Run again to refresh. |
 | `/optchat import` | Import history, or resume/discard a paused import. |
+| `/backtrack [1\|2\|3]` | Undo the last user message (or last 2–3), restoring the main profile and memory from just before that input. |
 | `/complete` | In a connected window: end the conversation and hand off to the main agent. With `--optchat-agent`: detach only, leaving the background agent running. |
 | `/tell-main <message>` | In a connected window: message the main agent. |
+
+### Backtrack (local feature)
+
+Before each real user input, OptChat saves a gzip-compressed full-profile snapshot
+under that profile's `.backtrack/`. It retains the latest three input boundaries,
+including inputs sent while a run is in progress. Slash commands and internal
+subagent reports don't consume save points. Snapshots persist across restarts;
+messages sent before installing this feature have no save point.
+
+Use `/backtrack` in the original main interactive Pi window, after stopping the main
+run and finishing/stopping subagents. `/backtrack 2` or `3` goes further back.
+Save points taken while subagents were active are refused: this first version
+doesn't replay running agents. Imports and inspectors must also be closed.
+
+Restoring replaces profile instructions, settings, raw memories, summaries, images,
+import generations, inboxes and saved child runs, then opens a fresh Pi session so
+the discarded exchange cannot reappear through previous-exchange context. The
+undone input is put in the editor without sending it. The chosen save point and
+every newer one are consumed; older save points remain available.
+
+This does not undo project file edits, commands, sent messages or other external
+effects. Actual usage/rate-limit records and Git history are retained. Old Pi
+session files also remain on disk, but are not part of the new conversation's
+context. A restore interrupted by a crash finishes on the next profile open.
 
 ## Models
 
