@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { record } from '../core/cache.ts';
 import { bytes, type Kind, type Origin } from '../core/memory.ts';
 import type { ImportedEntry } from '../core/import.ts';
+import { parseSkillBlocks } from '../skill-tokens.ts';
 export type { ImportedEntry };
 
 /** The histories Pi's OptChat imports, as their entries' `origin.source`. */
@@ -73,8 +74,6 @@ const codexTyped = (content: unknown) => (Array.isArray(content) ? content : [co
 const piTyped = (m: Record<string, unknown>) => m.role === 'user' && m.attribution !== 'agent' && m.synthetic !== true;
 /** OptChat writes `optchat.*` entries into every session it runs; those messages are already in a profile's memory. */
 const optchatEntry = (v: Record<string, unknown>) => v.type === 'custom' && String(v.customType).startsWith('optchat.');
-/** The skill and what followed it in a `/skill:name args` Pi expanded, as Pi's parseSkillBlock reads its own block. */
-const skillBlock = (text: string) => /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/.exec(text);
 /**
  * Where each source keeps its history under `home`: Pi's sessions (in Pi's agent directory, which PI_CODING_AGENT_DIR moves when `home`
  * is the user's own), then OMP's, its default profile in ~/.omp/agent/sessions and others in ~/.omp/profiles/<name>/agent/sessions. An app
@@ -101,8 +100,15 @@ function piUserText(v: Record<string, unknown>): string | undefined {
     return string(v.details.prompt)?.trim() || `/skill:${v.details.name} ${string(v.details.args) ?? ''}`.trimEnd();
   const m = v.type === 'message' ? v.message : undefined;
   if (!record(m)) return undefined;
-  // Pi expands `/skill:name args` into the skill's body followed by the args.
-  if (piTyped(m)) { const typed = text(m.content), skill = skillBlock(typed); return skill ? `/skill:${skill[1]} ${skill[2]?.trim() ?? ''}`.trimEnd() : typed; }
+  // Pi expands `/skill:name args` into the skill's body followed by the args. Since OptChat sessions are skipped during
+  // discovery, a single leading `<skill>` block always preserves Pi's native `/skill:<name> <args>` interpretation.
+  if (piTyped(m)) {
+    const typed = text(m.content), skills = parseSkillBlocks(typed);
+    if (!skills) return typed;
+    const rest = skills.body.trim();
+    if (skills.names.length === 1) return `/skill:${skills.names[0]} ${rest}`.trimEnd();
+    return rest || skills.names.map(name => `/skill:${name}`).join(' ');
+  }
   // `!cmd` and `$code` the user ran: the command as typed, never its output. `!!` and `$$` kept them from the model, so they stay out.
   if (m.excludeFromContext === true) return undefined;
   if (m.role === 'bashExecution' && typeof m.command === 'string') return `!${m.command}`;
