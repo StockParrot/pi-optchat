@@ -10,11 +10,13 @@ import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager
 import optchat from '../src/index.ts';
 import { controlImport, historyRoots, previewImport, readImport, readMemory, scanClaudeMemories, scanLocal, startImport, type Conversation, type ImportStatus } from '../src/files.ts';
 import { Memory } from '../src/memory.ts';
-import { bytes, head, NODE } from '../src/core/memory.ts';
-import { pendingImport, prepareImport, runImport } from '../src/import/job.ts';
+import { bytes, head, NODE, SOURCE, type Compression } from '../src/core/memory.ts';
+import { discardImport, pendingImport, prepareImport, runImport } from '../src/import/job.ts';
+import type { ImportedEntry } from '../src/import/sources.ts';
 import { estimate, parseSelection, select } from '../src/import/plan.ts';
 import { createProfile, describeOwner, loadConfig, lockProfile, memoryDirectory, profilePath, profileSocket, saveConfig, type ModelChoice } from '../src/profiles.ts';
 import { COMPACT } from '../src/core/prompts.ts';
+import { createCompressor as createCoreCompressor } from '../src/core/compactor.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
 
@@ -96,7 +98,9 @@ test('estimate and previewImport match staging for longLeaves, merges, unbuilt l
     lines(join(home, '.claude/projects/app/c1.jsonl'), [claude('u1', 'user', exactImp), claude('a1', 'assistant', overByHead)]);
     const { conversations } = await scanLocal('claude', await historyRoots('claude', home));
     const preview = await previewImport(profile, conversations);
-    assert.deepEqual([preview.append.longLeaves, preview.append.merges, preview.append.summaries], [1, 3, 6]);
+    // Appended as [note, exactImp, overByHead] after the built tree, whose compressed lines are the fixture's 7-byte 'summary': the note
+    // joins that line and their parent joins the built merge within NODE, so only the pair of 512-byte lines calls the compactor.
+    assert.deepEqual([preview.append.longLeaves, preview.append.merges, preview.append.summaries], [1, 1, 6]);
     assert.deepEqual([preview.rebuild.longLeaves, preview.rebuild.merges, preview.rebuild.summaries], [2, 4, 10]);
 
     // Empty conversation list returns all-zero estimates for both modes.
@@ -162,6 +166,77 @@ test('estimate and previewImport match staging for longLeaves, merges, unbuilt l
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
     removeDir(dir);
   }
+});
+
+test('estimate counts the compactor calls Memory makes: short pairs join for free, and a huge message sends at most SOURCE', async () => {
+  const dir = temp('oc-import-calls-');
+  // A compactor line of NODE bytes, about what a real one writes and what estimate() assumes.
+  const calls: Compression[] = [];
+  const memory = new Memory(dir, async input => { calls.push(input); return 'x'.repeat(NODE); });
+  try {
+    const imported = (i: number, text: string): ImportedEntry => ({ kind: i % 2 ? 'talk' : 'user', text, date: new Date(Date.UTC(2026, 2, 1, 0, i)).toISOString(),
+      receipt: `import:${i}`, origin: { source: 'claude', conversation: 'c', message: String(i), title: 't' } });
+    const short = (from: number, n: number) => Array.from({ length: n }, (_, k) => imported(from + k, `message ${from + k} ${'w'.repeat((from + k) % 40)}`));
+    const add = (entries: readonly ImportedEntry[]) => { for (const e of entries) memory.append(e.kind, e.text, e.date, e.receipt, e.origin); return memory.settle(undefined, 'tree'); };
+    const counted = (from: number) => ({ longLeaves: calls.slice(from).filter(c => c.part.l === 0).length, merges: calls.slice(from).filter(c => c.part.l > 0).length });
+
+    // 256 short messages: the tree has 255 merges, but the low ones join within NODE bytes and call nothing.
+    const first = short(0, 256);
+    const fresh = estimate(memory, first, 'append');
+    await add(first);
+    assert.deepEqual({ longLeaves: fresh.longLeaves, merges: fresh.merges }, counted(0));
+    assert.ok(fresh.merges > 0 && fresh.merges < 64, `merges ${fresh.merges}`);
+    assert.equal(fresh.summaries, memory.tree.size);
+
+    // Appending onto that built tree, with a long message among short ones, counts from the saved line sizes.
+    const before = calls.length, size = memory.tree.size;
+    const more = [...short(256, 40), imported(296, long('appended')), ...short(297, 23)];
+    const appended = estimate(memory, more, 'append');
+    await add(more);
+    assert.deepEqual({ longLeaves: appended.longLeaves, merges: appended.merges }, counted(before));
+    assert.equal(appended.summaries, memory.tree.size - size);
+
+    // A 2.4 MB paste: the compactor gets at most SOURCE characters of it, and that is what estimate() counts.
+    const huge = imported(320, 'y'.repeat(2_400_000));
+    const hugeEstimate = estimate(memory, [huge], 'append');
+    const sent = calls.length;
+    await add([huge]);
+    const leaf = calls.slice(sent).find(c => c.part.l === 0);
+    assert.ok(leaf && leaf.source.length <= SOURCE);
+    assert.ok(hugeEstimate.bytes <= SOURCE && hugeEstimate.bytes > SOURCE - 100, `bytes ${hugeEstimate.bytes}`);
+    assert.ok(Math.abs(hugeEstimate.bytes - bytes(leaf.source)) < 100);
+    assert.equal(hugeEstimate.tokens, Math.ceil(hugeEstimate.bytes / 4));
+  } finally { await memory.close(); removeDir(dir); }
+});
+
+test('estimate counts the provider calls of multiline messages, whose lines merges send flattened', async () => {
+  const dir = temp('oc-import-crlf-');
+  let provided = 0;
+  // The real compactor on a stub provider that answers with a NODE-byte line: it calls the provider only for a merge whose flattened
+  // source passes NODE bytes, though Memory hands it any whose raw source does.
+  const compress = createCoreCompressor({ retryable: () => false, model: () => ({
+    model: { id: 'compactor', name: 'compactor', api: 'openai-completions', provider: 'host', baseUrl: 'https://invalid.local', reasoning: false,
+      input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 1000 },
+    stream: model => {
+      provided++;
+      const stream = createAssistantMessageEventStream(), message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(NODE) }],
+        api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(), stopReason: 'stop', usage: emptyUsage() };
+      stream.push({ type: 'done', reason: 'stop', message }); stream.end();
+      return stream;
+    } }) });
+  const memory = new Memory(dir, compress);
+  try {
+    // Short Markdown messages with CRLF paragraph breaks: each break is 4 bytes raw and 1 flattened.
+    const staged: ImportedEntry[] = Array.from({ length: 256 }, (_, i) => ({ kind: i % 2 ? 'talk' : 'user',
+      text: Array.from({ length: 8 + i % 12 }, (_, k) => `p${k}`).join('\r\n\r\n'), date: new Date(Date.UTC(2026, 2, 1, 0, i)).toISOString(),
+      receipt: `import:${i}`, origin: { source: 'claude', conversation: 'c', message: String(i), title: 't' } }));
+    const predicted = estimate(memory, staged, 'append');
+    for (const e of staged) memory.append(e.kind, e.text, e.date, e.receipt, e.origin);
+    await memory.settle(undefined, 'tree');
+    assert.equal(predicted.longLeaves, 0);
+    assert.equal(predicted.merges, provided);
+    assert.ok(provided > 0 && provided < 127, `provider calls ${provided}`);
+  } finally { await memory.close(); removeDir(dir); }
 });
 
 test('parseSelection accepts valid model, strips extra keys, and rejects invalid model', () => {
@@ -362,6 +437,52 @@ test('startImport fails closed against an older owner when model is set, while m
     assert.equal(received.length, 1);
     assert.equal(received[0].action, 'import-start');
     assert.equal('model' in (JSON.parse(received[0].text ?? '{}') as Record<string, unknown>), false);
+  } finally {
+    await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve());
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+});
+
+test('resuming an import with a saved model override fails closed against an older owner, while one without stays on import-resume', async () => {
+  const dir = temp('oc-import-old-resume-'), oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = join(dir, 'optchat');
+  const received: string[] = [];
+  let server: ReturnType<typeof createServer> | undefined;
+  try {
+    createProfile('fixture');
+    const profile = profilePath('fixture');
+    // Simulate a 0.12.9 owner: it resumes on `import-resume` (with its own compactor), and destroys the socket on an unknown action.
+    server = createServer(socket => {
+      let buf = '';
+      socket.setEncoding('utf8');
+      socket.on('data', chunk => {
+        buf += chunk;
+        for (let nl: number; (nl = buf.indexOf('\n')) >= 0;) {
+          const frame = JSON.parse(buf.slice(0, nl)) as { id: number; action: string };
+          buf = buf.slice(nl + 1);
+          if (frame.action !== 'import-resume') { socket.destroy(); return; }
+          received.push(frame.action);
+          socket.write(JSON.stringify({ kind: 'reply', id: frame.id }) + '\n');
+        }
+      });
+    });
+    await new Promise<void>(resolve => server!.listen(profileSocket(profile, 'windows'), resolve));
+    const old = new Memory(profile, async () => 'summary');
+    await old.close();
+    const entries = [{ kind: 'user' as const, text: 'hello', date: '2026-01-01T00:00:00.000Z', receipt: 'import:one' }];
+
+    const override: ModelChoice = { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' };
+    assert.ok(prepareImport(profile, old, entries, 'append', 0, override));
+    await assert.rejects(controlImport(profile, 'resume'), /closed the connection before resuming the import\. It may run an older pi-optchat/);
+    assert.deepEqual(received, [], 'older owner never receives import-resume for a job with a model override');
+    const paused = await readImport(profile);
+    assert.deepEqual(paused.state === 'paused' && paused.model, override);
+
+    discardImport(profile);
+    assert.ok(prepareImport(profile, old, entries, 'append'));
+    assert.equal((await controlImport(profile, 'resume')).state, 'paused');
+    assert.deepEqual(received, ['import-resume']);
   } finally {
     await new Promise<void>(resolve => server ? server.close(() => resolve()) : resolve());
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
