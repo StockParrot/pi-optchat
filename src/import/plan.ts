@@ -1,8 +1,9 @@
-import { bytes } from '../core/memory.ts';
+import { bytes, cap, flat, head, NODE, SOURCE, type Part } from '../core/memory.ts';
+import { planImport } from '../core/import.ts';
 import { readMemory, type Memory } from '../memory.ts';
-import { memoryDirectory } from '../profiles.ts';
+import { isModelChoice, memoryDirectory, type ModelChoice } from '../profiles.ts';
 import { record } from '../core/cache.ts';
-import { readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
+import { copyKey, readConversation, scanChatGPT, SOURCES, withNotes, type Conversation, type ImportedEntry } from './sources.ts';
 import { deduplicate, type ImportMode } from './job.ts';
 
 // What choosing an import computes, for Pi's terminal picker and for another app through pi-optchat/files. Pi-free.
@@ -22,19 +23,46 @@ export async function select(memory: Memory, conversations: readonly Conversatio
   return { added: added.length, skipped, staged: withNotes(added), warnings };
 }
 
-export interface ImportEstimate { bytes: number; tokens: number; summaries: number }
-/** The text an import indexes (rebuild indexes the existing log again), as rough source tokens, and up to how many new summary nodes it builds. */
+export interface ImportEstimate { bytes: number; tokens: number; summaries: number; longLeaves: number; merges: number }
+/** The text an import sends the compactor (rebuild indexes the existing log again; each message at most SOURCE characters, as Memory
+ * sends it), as rough source tokens, how many new summary nodes it builds, and how many of them call the compactor: `longLeaves`, unbuilt
+ * messages over NODE bytes, and `merges`, unbuilt merges whose two lines, flattened and joined, exceed NODE bytes (shorter ones are kept
+ * as they are, for free). A compactor's line is taken to be NODE bytes, about what it writes; retries add variance. */
 export function estimate(memory: Memory, staged: readonly ImportedEntry[], mode: ImportMode): ImportEstimate {
-  const affected = mode === 'rebuild' ? [...memory.entries(), ...staged] : staged;
-  const size = affected.reduce((n, e) => n + bytes(e.text), 0);
-  let summaries = 0;
-  for (let n = memory.root.length + staged.length; n > 0; n = Math.floor(n / 2)) summaries += n;
-  if (mode === 'append') summaries -= memory.tree.size;
-  return { bytes: size, tokens: Math.ceil(size / 4), summaries };
+  const plan = planImport(memory.entries(), staged, mode, copyKey);
+  if (!plan) return { bytes: 0, tokens: 0, summaries: 0, longLeaves: 0, merges: 0 };
+  // In append mode the existing tree stays: its nodes are free and their saved sizes feed the merges above them.
+  const built = (part: Part) => mode === 'append' ? memory.node(part) : undefined;
+  let size = 0, longLeaves = 0, merges = 0, summaries = 0;
+  // Each node's line bytes, flattened as a merge sends them (saved sizes already are), level by level, as Memory.build() would leave them.
+  let level = plan.entries.map(e => {
+    const node = built({ l: 0, i: e.i });
+    if (node) return node.size;
+    summaries++;
+    size += bytes(cap(e.text, SOURCE));
+    // A message is at least as many bytes as characters: a long paste needs no encoding to be known long.
+    const source = e.text.length <= NODE && `${head(e)}: ${e.text}`;
+    if (source && bytes(source) <= NODE) return bytes(flat(source));
+    longLeaves++;
+    return NODE;
+  });
+  for (let l = 1; level.length > 1; l++) {
+    level = Array.from({ length: Math.floor(level.length / 2) }, (_, i) => {
+      const node = built({ l, i });
+      if (node) return node.size;
+      summaries++;
+      // A merge sends its halves' lines flattened, and the compactor keeps one within NODE bytes as it is.
+      const source = level[2 * i] + 1 + level[2 * i + 1];
+      if (source <= NODE) return source;
+      merges++;
+      return NODE;
+    });
+  }
+  return { bytes: size, tokens: Math.ceil(size / 4), summaries, longLeaves, merges };
 }
 
 /** What importing `conversations` into a profile would bring, for an app's footer before anything starts. Reads the profile's memory and the
- * sources, writes nothing. A big import costs about 3x `tokens` in compactor input (docs/import.md, Cost). */
+ * sources, writes nothing (docs/import.md, Cost). */
 export async function previewImport(profileDirectory: string, conversations: readonly Conversation[], signal?: AbortSignal) {
   const memory = await readMemory(memoryDirectory(profileDirectory));
   const { added, skipped, staged, warnings } = await select(memory, conversations, signal);
@@ -44,8 +72,9 @@ export async function previewImport(profileDirectory: string, conversations: rea
 export type ImportPreview = Awaited<ReturnType<typeof previewImport>>;
 
 /** An app's choice: conversations from one or several sources, in one run. `chatgpt` is the path `scanChatGPT` read, which the Pi that
- * runs the import reads again for the conversations' contents: they stay out of the request. */
-export interface ImportSelection { conversations: Conversation[]; mode: ImportMode; chatgpt?: string }
+ * runs the import reads again for the conversations' contents: they stay out of the request. `model` overrides the profile's compactor
+ * just for this import, without changing `config.json`. */
+export interface ImportSelection { conversations: Conversation[]; mode: ImportMode; chatgpt?: string; model?: ModelChoice }
 const isConversation = (c: unknown): c is Conversation => record(c) && SOURCES.some(s => s === c.source)
   && ['id', 'file', 'title', 'project', 'date'].every(k => typeof c[k] === 'string') && Number.isSafeInteger(c.size);
 /** An app's selection as the profile socket carries it, checked. */
@@ -53,13 +82,19 @@ export function parseSelection(text: string): ImportSelection {
   let value: unknown;
   try { value = JSON.parse(text); } catch { value = undefined; }
   if (!record(value) || !Array.isArray(value.conversations) || !value.conversations.every(isConversation)
-    || value.mode !== 'append' && value.mode !== 'rebuild' || value.chatgpt !== undefined && typeof value.chatgpt !== 'string') throw new Error('Invalid import selection');
-  return { conversations: value.conversations.map(({ source, id, file, title, project, date, size }) => ({ source, id, file, title, project, date, size })),
-    mode: value.mode, ...typeof value.chatgpt === 'string' && { chatgpt: value.chatgpt } };
+    || value.mode !== 'append' && value.mode !== 'rebuild'
+    || value.chatgpt !== undefined && typeof value.chatgpt !== 'string'
+    || value.model !== undefined && !isModelChoice(value.model)) throw new Error('Invalid import selection');
+  return {
+    conversations: value.conversations.map(({ source, id, file, title, project, date, size }) => ({ source, id, file, title, project, date, size })),
+    mode: value.mode,
+    ...typeof value.chatgpt === 'string' && { chatgpt: value.chatgpt },
+    ...value.model && { model: { provider: value.model.provider, model: value.model.model, thinking: value.model.thinking } },
+  };
 }
 /** What an app's selection stages in `memory`, as the terminal picker's would: refuses when nothing is new. ChatGPT conversations get
  * their contents from the export again; one no longer in it is left out. */
-export async function stageSelection(memory: Memory, { conversations, mode, chatgpt }: ImportSelection, signal?: AbortSignal) {
+export async function stageSelection(memory: Memory, { conversations, mode, chatgpt, model }: ImportSelection, signal?: AbortSignal) {
   let chosen = conversations;
   if (chosen.some(c => c.source === 'chatgpt')) {
     if (!chatgpt) throw new Error('ChatGPT conversations need the export path they were scanned from.');
@@ -68,5 +103,5 @@ export async function stageSelection(memory: Memory, { conversations, mode, chat
   }
   const { added, skipped, staged } = await select(memory, chosen, signal);
   if (!added) throw new Error(`Nothing new to import (${skipped} messages already present).`);
-  return { entries: staged, mode, skipped };
+  return { entries: staged, mode, skipped, ...model && { model } };
 }
