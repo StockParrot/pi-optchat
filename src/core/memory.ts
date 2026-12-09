@@ -4,6 +4,8 @@ import type { Saved, Store } from './store.ts';
 
 export const NODE = 512;
 export const VIEW = 128_000;
+/** Default extra bytes allowed when replaying eligible dialogue from the original log. */
+export const MEATY_BUDGET = 100_000;
 export const CAP = 30_000;
 /** The most characters of one message a leaf sends the compactor, so a huge paste can't overflow it; zoom still pages through all of it. */
 export const SOURCE = 100_000;
@@ -269,7 +271,46 @@ export class Memory {
     if (!this.node(part)) this.unbuilt.add(i);
   }
   get view(): readonly Part[] { return this.chat.parts; }
-  render() { return `${VIEW_OPEN}${this.view.map(p => `${start(p)}+${2 ** p.l}|${flat(this.line(p))}`).join('\n')}\n</chat>`; }
+  /** Renders the already-budgeted view. Meaty exchange only changes playback: visible talk+ → user runs use log text,
+   * not summaries. It never changes the tree, saved view, measured size or the compactor's own context. */
+  render({ meatyExchange = false, meatyBudget = MEATY_BUDGET }: { meatyExchange?: boolean; meatyBudget?: number } = {}) {
+    const expanded = new Map<number, string>();
+    if (meatyExchange) {
+      const eligible = new Set<number>();
+      // Walk visible leaves, not the whole history. A merged node or any other kind breaks the balloon; its hidden
+      // messages stay summarized. A balloon is eligible only once the following user entry is also a visible leaf.
+      let talks: number[] = [];
+      for (const part of this.view) {
+        if (part.l !== 0) { talks = []; continue; }
+        const message = this.root[part.i];
+        if (message.kind === 'talk') { talks.push(part.i); continue; }
+        if (message.kind === 'user' && talks.length) {
+          for (const i of talks) eligible.add(i);
+          eligible.add(part.i);
+        }
+        talks = [];
+      }
+      // Spend only the added UTF-8 bytes, newest entry first. A balloon establishes eligibility, but its entries
+      // are inflated individually: the budget may keep a recent user literal and leave its preceding talks summarized.
+      // Stop at the FIRST entry that would exceed the allowance; don't skip it to hunt for cheaper, older entries.
+      let added = 0;
+      for (let at = this.view.length - 1; at >= 0; at--) {
+        const part = this.view[at];
+        if (part.l !== 0 || !eligible.has(part.i)) continue;
+        const original = `${head(this.root[part.i])}: ${this.text(part.i)}`;
+        const delta = bytes(original) - bytes(flat(this.line(part)));
+        if (added + delta > meatyBudget) break;
+        expanded.set(part.i, original);
+        added += delta;
+      }
+    }
+    return `${VIEW_OPEN}${this.view.map(p => {
+      // Originals retain their paragraph/code formatting. The id+n header and kind still identify the entry;
+      // only selected originals may span several physical lines. Unselected entries retain their existing summary.
+      const text = (p.l === 0 ? expanded.get(p.i) : undefined) ?? flat(this.line(p));
+      return `${start(p)}+${2 ** p.l}|${text}`;
+    }).join('\n')}\n</chat>`;
+  }
   get ready() { return this.view.every(p => this.node(p)); }
   get pending() { return this.unbuilt.size; }
   get active() { return this.busy.size; }

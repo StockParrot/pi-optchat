@@ -49,6 +49,7 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 - Pairs of lines merge into a binary tree of summaries: recent lines cover one message each, older lines cover more.
 - Each turn starts from a fresh context: the memory view (the tree's lines, up to 128,000 bytes), your previous exchange, and your new message.
 - When the view passes 128,000 bytes, lines merge in one batch down to 64,000, so between merges it only grows at the end and each turn reads the last one's view from the cache.
+- Meaty exchange (on by default) then replays visible individual `talk` blocks followed immediately by a `user` entry from the original log, preserving their text and paragraphs. Several consecutive `talk` entries form one eligible block. Eligible entries expand individually, newest first, counting original UTF-8 bytes minus summary bytes against Meaty budget (100,000 extra bytes by default). The first entry that would exceed it stops the walk, without skipping to cheaper older entries. This is after normal budgeting: the sent view can exceed 128,000 bytes, without merging anything else to compensate. The log, tree and compactor context are unchanged.
 - The agent reads originals with `zoom` (open a line into the two it was made from, or a message in full) and `date`.
 
 [Victor's recipe](https://gist.github.com/VictorTaelin/91837951a5ce5b38f341ec1ba1df6449) explains the design; [How it differs from the recipe](#how-it-differs-from-the-recipe) lists what OptChat changes.
@@ -110,7 +111,7 @@ Compression and subagents make extra model requests with your provider credentia
 
 ## Settings
 
-`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Previous exchange, Summary size tolerance and Turn refresh threshold.
+`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Previous exchange, Meaty exchange, Summary size tolerance and Turn refresh threshold.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -121,12 +122,14 @@ Compression and subagents make extra model requests with your provider credentia
 | Group subagent reports | off | Off: each subagent reports as soon as it finishes (the recipe). On: the subagents started by one spawn report together, in one message once the last of them finishes. Applies to the next spawn. |
 | Previous exchange | on | Replays your last request and answer in full with the next turn. Off is the recipe. |
 | Previous exchange limit | 16 KB | A larger last exchange is left out. |
+| Meaty exchange | on | After normal budgeting, visible individual `talk` entries immediately followed by a visible individual `user` entry are eligible for replay from the original log (all consecutive talks in the block). Merged nodes and other kinds stay summarized. Meaty budget limits the expansion, without compensating merges. Independent of Previous exchange; applies to the next turn/refresh and new subagents or connected windows. |
+| Meaty budget | 100,000 bytes | Maximum extra UTF-8 bytes for Meaty exchange: original minus summary, per eligible message, newest first. Stop at the first overflow, even if older messages would fit. The cutoff may split a talk/user block. 0 permits no extra growth. Applies to the next turn/refresh and new subagents or connected windows. |
 | Memory search | off | Gives the agent, and subagents started or resumed after the change, a `search` tool over your original messages. Off is the recipe: zoom and date only. Applies from the next turn. |
 | Summary size tolerance | 640 bytes | The compactor is always asked for 512-byte lines; a longer line up to this size is kept instead of retried. 512 is the recipe's strict rule. |
 | Turn refresh threshold | 30% | Once the current turn's verbatim messages pass this share of the model's context window, they move into memory and the turn goes on with a fresh window (see [Good to know](#good-to-know)). Type 30, 30% or 0.3. 0% is off, as in the recipe. Applies from the next call. |
 | Summaries at once | 8 | Summaries built at once, by chat compaction and by an import, 1 to 64. With N at once, a summary can see up to N−1 lines not summarized yet before it, so higher is faster but a little less accurate (at 8 that costs about 0.8 points per summary, #108). Higher also hits your provider's rate limits harder (the compactor retries what is refused), so if your provider caps parallel requests, set it below that cap so the main turn has room. Applies to the next import, and to chat once the profile opens again. A `config.json` that still says `importJobs` keeps its value. |
 
-Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once); Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults.
+Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once), except Meaty budget, which also accepts 0; Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults.
 
 **Upgrading from 0.6.x:** subagent levels used to be fixed at 3 and now default to 1, so subagents no longer start their own subagents until you set Subagent levels to 2 or 3.
 

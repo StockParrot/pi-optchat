@@ -272,11 +272,11 @@ export class Children {
     const cancelled = () => this.closing || (parentId !== undefined && this.parentRun(parentId)?.state !== 'running');
     if (parentId && (!parent || parent.state !== 'running')) throw new Error('The parent is no longer running.');
     const depth = parent ? level(parent) + 1 : 1;
-    const { subagentLevels, maxAgents, groupReports } = this.settings;
+    const { subagentLevels, maxAgents, groupReports, meatyExchange, meatyBudget } = this.settings;
     if (depth > subagentLevels) throw new Error(`Delegation depth limit reached: this profile allows ${subagentLevels} level${subagentLevels === 1 ? '' : 's'} of subagents.`);
     if (this.closing) throw new Error('Profile is closing.');
     if (this.full(tasks.length)) throw new Error(`Profile limit: at most ${maxAgents} active agents, including parents and descendants. Reduce the batch or continue without delegating.`);
-    const view = this.memory.render();
+    const view = this.memory.render({ meatyExchange, meatyBudget });
     const launched = await this.track(this.launchBatch({ tasks: runs, cwd, depth, parentId, connected, signal, cancelled }));
     // Grouped, the last child of this spawn to finish delivers every report; otherwise each reports on its own.
     const batch = groupReports && !connected ? { ids: launched.map(c => c.info.id), reports: new Map<string, string>() } : undefined;

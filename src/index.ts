@@ -586,7 +586,7 @@ export default function optchat(pi: ExtensionAPI) {
         show();
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
-        view = a.memory.render(); // Capture old history before logging the new input.
+        view = a.memory.render({ meatyExchange: a.config.meatyExchange, meatyBudget: a.config.meatyBudget }); // Capture old history before logging the new input.
         flush();
       }
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
@@ -595,7 +595,7 @@ export default function optchat(pi: ExtensionAPI) {
         const { cut, size } = refresh, began = Date.now();
         ctx.ui.setWorkingMessage(`OptChat: moving this turn's ${Math.round(size / 4000)}k tokens into memory…`);
         try { flush(); await a.memory.settle(ctx.signal); } finally { ctx.ui.setWorkingMessage(); }
-        view = a.memory.render(); keep = cut;
+        view = a.memory.render({ meatyExchange: a.config.meatyExchange, meatyBudget: a.config.meatyBudget }); keep = cut;
         ctx.ui.notify(`OptChat moved ${Math.round(size / 4000)}k tokens of this turn into memory (${((Date.now() - began) / 1000).toFixed(1)}s).`, 'info');
       }
       // Built on every call, unlike the view, so it is never out of date; it goes last, after everything cached.

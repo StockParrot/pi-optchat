@@ -1,5 +1,5 @@
 import { ACCEPTED_BYTES } from './core/compactor.ts';
-import { NODE } from './core/memory.ts';
+import { MEATY_BUDGET, NODE } from './core/memory.ts';
 
 /** Per-profile choices where OptChat departs from Victor's recipe. Each default is the recipe's behaviour unless noted. */
 export const SETTINGS = {
@@ -30,6 +30,12 @@ export const SETTINGS = {
   refreshAt: { kind: 'percent', label: 'Turn refresh threshold', default: 0.3, min: 0, max: 0.9,
     description: 'When a turn fills this share of the context window, it moves into memory and continues in a fresh window. 0%: off (Victor\'s recipe). OPTCHAT_REFRESH_AT overrides it.',
     applies: 'Applies from the next call and to new or resumed subagents.' },
+  meatyExchange: { kind: 'toggle', label: 'Meaty exchange', default: true,
+    description: 'Replay visible talk blocks followed immediately by a user message from the original log. Only individual leaves expand, after the normal view budget; other summaries stay unchanged. Independent of Previous exchange.',
+    applies: 'Applies when the next turn or turn refresh builds its view, and to new subagents or connected windows.' },
+  meatyBudget: { kind: 'number', label: 'Meaty budget', default: MEATY_BUDGET, min: 0, unit: 'bytes',
+    description: 'Extra UTF-8 bytes allowed for Meaty exchange, original minus summary. Expand eligible messages newest first; stop at the first that would exceed this budget. 0 allows no extra growth. Does not change the normal view budget.',
+    applies: 'Applies when the next turn or turn refresh builds its view, and to new subagents or connected windows.' },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;

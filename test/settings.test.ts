@@ -9,7 +9,8 @@ import type { Component } from '@earendil-works/pi-tui';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
-import { createProfile, defaults, loadConfig, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
+import { createProfile, defaults, loadConfig, memoryDirectory, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
+import { SETTING_KEYS } from '../src/settings.ts';
 import { settingsPage } from '../src/settings-page.ts';
 import { updateConfig } from '../src/files.ts';
 import { COMPACT, SEARCH_DOC } from '../src/core/prompts.ts';
@@ -59,10 +60,12 @@ test('a config.json from before settings existed loads with the defaults, and se
   try {
     writeFileSync(join(dir, 'config.json'), JSON.stringify({ compactor: defaults.compactor, subagent: defaults.subagent }));
     assert.deepEqual(loadConfig(dir), { ...defaults, subagentLevels: 1, maxAgents: 8, previousExchange: true, previousExchangeKB: 16, memorySearch: false, summaryAcceptBytes: 640 });
-    const changed = { ...loadConfig(dir), subagentLevels: 3, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512 };
+    assert.equal(loadConfig(dir).meatyExchange, true, 'older profiles inherit Meaty exchange on');
+    assert.equal(loadConfig(dir).meatyBudget, 100000, 'older profiles inherit the extra-byte allowance');
+    const changed = { ...loadConfig(dir), subagentLevels: 3, maxAgents: 12, previousExchange: false, previousExchangeKB: 4, memorySearch: true, summaryAcceptBytes: 512, meatyExchange: false, meatyBudget: 0 };
     saveConfig(dir, changed);
     assert.deepEqual(loadConfig(dir), changed);
-    for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65]] as const) {
+    for (const [key, value] of [['subagentLevels', 0], ['maxAgents', -1], ['previousExchangeKB', 1.5], ['subagentLevels', '3'], ['previousExchange', 'yes'], ['meatyExchange', 'yes'], ['meatyBudget', -1], ['meatyBudget', 1.5], ['meatyBudget', '100000'], ['meatyBudget', null], ['summaryAcceptBytes', 511], ['maxAgents', null], ['jobs', 0], ['jobs', 65]] as const) {
       writeFileSync(join(dir, 'config.json'), JSON.stringify({ ...changed, [key]: value }));
       assert.throws(() => loadConfig(dir), /Invalid profile config/, `${key}: ${value}`);
     }
@@ -415,6 +418,77 @@ test('another app changes settings through the Pi that owns the profile: it appl
     await assert.rejects(updateConfig(profile, { subagent: { ...model, thinking: 'high' } }), /fixture\/fixture with thinking high is not offered by this Pi/);
     await assert.rejects(updateConfig(profile, { subagent: { provider: 'other', model: 'x', thinking: 'off' } }), /not offered by this Pi/);
     assert.equal(readFileSync(join(profile, 'config.json'), 'utf8'), before);
+  } finally {
+    if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
+    if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;
+    removeDir(dir);
+  }
+});
+
+test('Meaty exchange defaults on in the real main-agent request, toggles through Settings, and is independent of Previous exchange', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-meaty-')), oldHome = process.env.OPTCHAT_HOME;
+  process.env.OPTCHAT_HOME = dir;
+  const turns: Context[] = [];
+  const { runtime } = await fixture(dir, context => {
+    if (context.messages.some(m => m.role === 'system' && m.content === COMPACT)) return 'summary without original wording';
+    turns.push(context);
+    return 'ok';
+  });
+  let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
+  try {
+    createProfile('fixture');
+    const profile = profilePath('fixture');
+    saveConfig(profile, { ...loadConfig(profile), compactor: model, previousExchange: false });
+    // Older dialogue is already in the log before the current input is captured. Two talks form one balloon.
+    const memory = new Memory(memoryDirectory(profile), async () => 'summary without original wording');
+    const originals = ['first distinctive joke '.repeat(40), 'second distinctive joke '.repeat(40), 'user recalls the joke '.repeat(40)];
+    for (let i = 0; i < originals.length; i++) memory.append(i === 2 ? 'user' : 'talk', originals[i]);
+    await memory.settle(AbortSignal.timeout(5000), 'tree');
+    await memory.close();
+    const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, cacheWarming: 'off', retry: { enabled: false } });
+    const loader = new DefaultResourceLoader({ cwd: dir, agentDir: join(dir, 'agent'), settingsManager,
+      noExtensions: true, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories: [optchat] });
+    await loader.reload();
+    const manager = SessionManager.inMemory(dir);
+    manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
+    session = (await createAgentSession({ modelRuntime: runtime, model: runtime.getModel('fixture', 'fixture'), resourceLoader: loader, settingsManager, sessionManager: manager, tools: [] })).session;
+    let budgetEdit: number | undefined;
+    const custom = (async (factory: (tui: unknown, theme: Theme, keys: unknown, done: (result: undefined) => void) => Component) => {
+      const page = factory({ requestRender: () => {} }, plain, {}, () => {});
+      // Find the new row by its registry key; adding future settings won't make this test toggle the wrong control.
+      for (let i = 0; i < 2 + SETTING_KEYS.indexOf(budgetEdit === undefined ? 'meatyExchange' : 'meatyBudget'); i++) page.handleInput?.('\x1b[B');
+      if (budgetEdit === undefined) page.handleInput?.(' ');
+      else {
+        page.handleInput?.('\r');
+        for (const character of String(budgetEdit)) page.handleInput?.(character);
+        page.handleInput?.('\r');
+      }
+      page.handleInput?.('\x1b');
+    }) as unknown as ExtensionUIContext['custom'];
+    await session.bindExtensions({ uiContext: { ...session.extensionRunner.getUIContext(), custom }, mode: 'tui' });
+    const rendered = () => turns.at(-1)!.messages.map(m => textContent(m.content)).join('\n');
+    await session.prompt('First new task.');
+    for (const text of originals) assert.ok(rendered().includes(text));
+    await session.prompt('/optchat settings');
+    assert.equal(loadConfig(profile).meatyExchange, false);
+    await session.prompt('Second new task.');
+    for (const text of originals) assert.ok(!rendered().includes(text));
+    await session.prompt('/optchat settings');
+    assert.equal(loadConfig(profile).meatyExchange, true);
+    await session.prompt('Third new task.');
+    for (const text of originals) assert.ok(rendered().includes(text));
+    assert.equal(loadConfig(profile).previousExchange, false);
+    budgetEdit = 0;
+    await session.prompt('/optchat settings');
+    assert.equal(loadConfig(profile).meatyBudget, 0);
+    await session.prompt('Fourth new task, without added bytes.');
+    for (const text of originals) assert.ok(!rendered().includes(text));
+    budgetEdit = Buffer.byteLength(`user: ${originals[2]}`) - Buffer.byteLength('summary without original wording');
+    await session.prompt('/optchat settings');
+    assert.equal(loadConfig(profile).meatyBudget, budgetEdit);
+    await session.prompt('Fifth new task, with room for the original user only.');
+    assert.ok(rendered().includes(originals[2]));
+    assert.ok(!rendered().includes(originals[0]) && !rendered().includes(originals[1]));
   } finally {
     if (session) { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); }
     if (oldHome === undefined) delete process.env.OPTCHAT_HOME; else process.env.OPTCHAT_HOME = oldHome;

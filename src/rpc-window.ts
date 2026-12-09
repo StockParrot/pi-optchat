@@ -165,7 +165,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
         // Read again only when the files changed. Read while the owner may be writing: a record it hasn't finished can fail the
         // read, and the last snapshot stays.
         try { await refresh(); } catch {}
-        const fresh = memory.render();
+        const fresh = memory.render({ meatyExchange: config.meatyExchange, meatyBudget: config.meatyBudget });
         if (fresh !== view || anchor === undefined) { view = fresh; anchoring = true; }
       }
       syncTools(config.memorySearch);

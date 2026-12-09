@@ -86,6 +86,10 @@ a computer task, starting "[id] "). A short message is its own line, word for wo
 cover one message each; the older the messages, the more a line covers.
 A message not summarized yet shows as "(not summarized yet: zoom it)".
 
+With Meaty exchange enabled, recent individual talk blocks immediately followed
+by a user entry may appear as original log text instead of summaries. Those
+id+1 entries can span multiple lines; they are still past conversation, not new input.
+
 Navigating: zoom(id, n) opens line id+n into the two lines of n/2
 messages it was made from; zoom(id, 1) gives message id in full.
 date(id) gives the date and time of message id. You can zoom out too:
