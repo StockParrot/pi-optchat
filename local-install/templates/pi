@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Locate everything from this launcher, never from the caller's working directory.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+case "$(uname -sm)" in
+    'Linux x86_64') platform=linux-x64 ;;
+    'Linux aarch64'|'Linux arm64') platform=linux-arm64 ;;
+    *) echo 'This installation supports Linux x86-64 and ARM64 (glibc).' >&2; exit 1 ;;
+esac
+export PATH="$root/runtime/$platform/bin:$PATH"
+# Any later extension installation also uses this installation's npm cache/prefix.
+export npm_config_cache="$root/.cache/npm"
+export npm_config_prefix="$root/runtime/$platform"
+# Environment overrides remain useful for disposable tests and alternative data roots.
+export PI_CODING_AGENT_DIR="${PI_CODING_AGENT_DIR:-$root/data/pi/agent}"
+export OPTCHAT_HOME="${OPTCHAT_HOME:-$root/data/optchat}"
+# Capture the release's real path: a rebuild must not switch a running process's assets.
+[[ -d "$root/build/current/app" ]] || { echo "Build missing. Run: $root/build_pi.sh" >&2; exit 1; }
+release=$(cd -- "$root/build/current" && pwd -P)
+# MCP administration is dispatched before normal argument parsing: the command
+# must be first, and it deliberately does not load session extensions. Putting
+# --extension before `mcp` instead turns the command into a conversational prompt.
+if [[ "${1:-}" == mcp ]]; then
+    exec "$root/runtime/$platform/bin/node" \
+        "$release/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"
+fi
+exec "$root/runtime/$platform/bin/node" \
+    "$release/app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" \
+    --extension "$release/app/node_modules/pi-optchat" "$@"
