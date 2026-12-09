@@ -152,8 +152,16 @@ OptChat depois**. Sem force-push: conflitos remotos exigem revisão. Assim clien
 nunca veem um pin para um Pi ainda não publicado. A autenticação usa o Git habitual
 ou o `.env` local com `GITHUB_ACTOK`, via askpass temporário; token nunca entra em URL.
 A identidade Git é por repositório. O `.env`, dados, exports, logs, backups e memórias
-não entram na receita publicada. Não rode o updater consumidor sobre esta cópia de
-desenvolvimento: faça os merges/testes e publique daqui.
+não entram na receita publicada.
+
+O mesmo `source /caminho/da/instalacao/update_optchat.sh` funciona nesta mantenedora:
+detecta `origin` upstream + `fork` StockParrot e atualiza **somente pelos forks**,
+preservando branches e remotes. Exige fast-forward nos dois projetos, fontes limpos
+e receita local idêntica à versão commitada; recusa commits não publicados e edições
+na receita. Não integra upstream nem publica automaticamente. Falha de build restaura
+os commits mantendo os branches. Logs, backups, dados e releases anteriores ficam.
+Um agente pode executar `bash /caminho/da/instalacao/update_optchat.sh` sem encerrar
+sua sessão: a release antiga permanece disponível; feche/reabra Pi para usar a nova.
 
 A receita tem testes de integração offline próprios:
 `bash source/local-install/test-distribution.sh`. Usam repositórios Git descartáveis,

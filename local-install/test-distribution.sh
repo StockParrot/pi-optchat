@@ -71,4 +71,39 @@ touch "$root/fail-build"
 if bash "$root/update_optchat.sh"; then echo 'Failed build wrongly succeeded'; exit 1; fi
 [[ $(git -C "$root/source/pi-optchat" rev-parse HEAD) == "$before_opt" ]]
 [[ $(cat "$root/data/private") == secret && $(readlink "$root/build/current") == releases/fixture ]]
-echo 'PASS: fresh install, sourced-shell preservation, spaces, paired update, dirty refusal, rollback and private data.'
+# Maintainer installation: same published pair, but branches and upstream origins.
+maint="$tmp/maintainer with spaces"
+mkdir -p "$maint/source" "$maint/data"
+for name in pi pi-optchat; do
+    git clone -q "https://github.com/StockParrot/$name.git" "$maint/source/$name"
+    git -C "$maint/source/$name" remote rename origin fork
+    git -C "$maint/source/$name" config user.name Fixture
+    git -C "$maint/source/$name" config user.email fixture@example.invalid
+done
+git -C "$maint/source/pi" remote add origin https://github.com/earendil-works/pi.git
+git -C "$maint/source/pi-optchat" remote add origin https://github.com/jonaslsaa/pi-optchat.git
+git -C "$maint/source/pi-optchat" reset --keep "$before_opt"
+cp -a "$maint/source/pi-optchat/local-install" "$maint/source/"
+echo private > "$maint/data/sentinel"
+bash "$maint/source/local-install/distribute.sh" update "$maint"
+for name in pi pi-optchat; do [[ $(git -C "$maint/source/$name" branch --show-current) == main ]]; done
+[[ $(git -C "$maint/source/pi" remote get-url origin) == https://github.com/earendil-works/pi.git ]]
+[[ $(git -C "$maint/source/pi-optchat" remote get-url origin) == https://github.com/jonaslsaa/pi-optchat.git ]]
+# External recipe edits must not be overwritten even if both Git trees are clean.
+echo '# unpublished' >> "$maint/source/local-install/build.sh"
+if bash "$maint/update_optchat.sh"; then echo 'Recipe edit overwritten'; exit 1; fi
+cp "$maint/source/pi-optchat/local-install/build.sh" "$maint/source/local-install/build.sh"
+# A local commit is work too: do not rewind it to an older published Pi pin.
+echo unpublished >> "$maint/source/pi/content"
+git -C "$maint/source/pi" commit -qam unpublished
+if bash "$maint/update_optchat.sh"; then echo 'Unpublished Pi commit overwritten'; exit 1; fi
+git -C "$maint/source/pi" reset --keep "$new"
+# Build failure after a real fast-forward restores branch tips and data.
+maint_old=$(git -C "$maint/source/pi-optchat" rev-parse HEAD)
+echo fourth >> "$tmp/pi-optchat/content"; git -C "$tmp/pi-optchat" commit -qam fourth; git -C "$tmp/pi-optchat" push -q origin main
+touch "$maint/fail-build"
+if bash "$maint/update_optchat.sh"; then echo 'Maintainer failed build succeeded'; exit 1; fi
+[[ $(git -C "$maint/source/pi-optchat" rev-parse HEAD) == "$maint_old" ]]
+[[ $(git -C "$maint/source/pi-optchat" branch --show-current) == main ]]
+[[ $(cat "$maint/data/sentinel") == private ]]
+echo 'PASS: consumer + maintainer updates, branches/remotes, recipe edits, unpublished commits, rollback, data and shell.'
