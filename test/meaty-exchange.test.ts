@@ -91,6 +91,27 @@ test('multiline originals survive view cache splitting byte-for-byte and leave t
   assert.equal(payload.messages[0].content.at(-1)!.text, '\n\nCurrent task');
 });
 
+test('system cache marks coexist with multiline Meaty playback without changing text or exceeding four marks', async () => {
+  const { memory, entries } = await fixture(Array.from({ length: 120 }, (_, i) => i % 2 ? 'user' : 'talk'));
+  const view = memory.render({ meatyExchange: true });
+  assert.ok(view.includes(entries.at(-1)!.text), 'the fixture includes complete multiline originals');
+  // Exercise both upstream system-cache forms and the compactor's unmarked end.
+  // A long view reaches every look-back position, so a fifth mark cannot hide in a short fixture.
+  for (const options of [{ system: false }, { system: true }, { system: 'Shared instructions' }, { system: true, end: false }]) {
+    type Block = { type: string; text: string; cache_control?: { type: string } };
+    const system: Block[] = [{ type: 'text', text: 'Shared instructions\n\nConversation-specific instructions' }];
+    const content: Block[] = [{ type: 'text', text: `${view}\n\nCurrent task` }];
+    const payload = { system, messages: [{ role: 'user', content }] };
+    cachePayload(payload, options);
+    assert.equal(system.map(block => block.text).join(''), 'Shared instructions\n\nConversation-specific instructions');
+    assert.equal(content.map(block => block.text).join(''), `${view}\n\nCurrent task`);
+    assert.equal(content.at(-1)!.text, '\n\nCurrent task');
+    assert.equal([...system, ...content].filter(block => block.cache_control).length, 4);
+    assert.equal(system.some(block => block.cache_control), !!options.system);
+    if (typeof options.system === 'string') assert.equal(system[0].text, options.system);
+  }
+});
+
 /** Headers are unchanged by expansion, so the cost is exactly the UTF-8 difference of the two bodies. */
 function extra(memory: Memory, entry: Entry) {
   return bytes(`${entry.kind}: ${entry.text}`) - bytes(memory.summary({ l: 0, i: entry.i })!.replace(/[\r\n]+/g, ' '));
