@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
 import { createConnection, createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { record } from './core/cache.ts';
 import { atomicWrite } from './store.ts';
 import type { Store } from './core/store.ts';
@@ -14,8 +14,10 @@ const PIPE_PREFIX = '\\\\.\\pipe\\';
 export const THINKING = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export interface ModelChoice { provider: string; model: string; thinking: typeof THINKING[number] }
 export const dataHome = () => resolve(process.env.OPTCHAT_HOME ?? join(homedir(), '.optchat'));
+/** Local persona metadata, independent of the directory name. */
+export interface ProfileIdentity { profileName: string; profileUUID: string; profileColor: string; profileColorName: string }
 /** `main` is the last model and thinking level picked in Pi while this profile was open, recorded on the first open too. */
-export interface ProfileConfig extends Settings { compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice }
+export interface ProfileConfig extends Settings, Partial<ProfileIdentity> { compactor: ModelChoice; subagent: ModelChoice; main?: ModelChoice }
 /** A new profile's config. One shared object: copy it, don't change it. */
 export const defaults: ProfileConfig = {
   compactor: { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'medium' },
@@ -25,12 +27,15 @@ export const defaults: ProfileConfig = {
 const PROFILE_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 /** `home` is OptChat's data directory, `dataHome()` unless a host passes its own. */
 export function profilePath(name: string, home = dataHome()) {
+  // Local bindings carry their absolute address, not their persona's display name.
+  if (isAbsolute(name) && basename(name) === 'optid') return resolve(name);
   if (!PROFILE_NAME.test(name)) throw new Error('Profile names: 1–64 lowercase letters, digits, hyphens, or underscores.');
+  if (name === 'optid_config') throw new Error('optid_config is reserved for local profile generators.');
   return join(home, 'profiles', name);
 }
 export function listProfiles(home = dataHome()) {
   const root = join(home, 'profiles');
-  return existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter(f => f.isDirectory() && PROFILE_NAME.test(f.name)).map(f => f.name).sort() : [];
+  return existsSync(root) ? readdirSync(root, { withFileTypes: true }).filter(f => f.isDirectory() && f.name !== 'optid_config' && PROFILE_NAME.test(f.name)).map(f => f.name).sort() : [];
 }
 /** The file in a profile that names its active memory generation. */
 export const ACTIVE_MEMORY = 'active-memory.json';
@@ -50,6 +55,7 @@ export function memoryDirectory(dir: string): string {
   return path;
 }
 export function createProfile(name: string, home = dataHome()) {
+  if (name === 'local') throw new Error('local is reserved for the current project profile.');
   const dir = profilePath(name, home);
   if (existsSync(dir)) throw new Error(`Profile already exists: ${name}`);
   mkdirSync(resolve(dir, '..'), { recursive: true, mode: 0o700 });
@@ -77,14 +83,32 @@ export function isModelChoice(value: unknown): value is ModelChoice {
     && THINKING.some(level => level === value.thinking);
 }
 export const loadConfig = (dir: string) => parseConfig(dir, JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')));
+/** Materialize newly introduced settings once, under the profile lock. Reading a config stays read-only for other apps. */
+export function completeConfig(dir: string): ProfileConfig {
+  const raw: unknown = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
+  const config = parseConfig(dir, raw);
+  // parseConfig validated this file; retain even keys a newer extension may have added.
+  const value = raw as Record<string, unknown>;
+  if (SETTING_KEYS.some(key => !Object.hasOwn(value, key)))
+    atomicWrite(join(dir, 'config.json'), JSON.stringify({ ...value, ...readSettings(value) }, null, 2) + '\n');
+  return config;
+}
 function parseConfig(dir: string, value: unknown): ProfileConfig {
   if (!record(value) || !isModelChoice(value.compactor) || !isModelChoice(value.subagent) || value.main !== undefined && !isModelChoice(value.main)) throw new Error(`Invalid profile config: ${dir}/config.json`);
   const { compactor, subagent, main } = value;
-  try { return { compactor, subagent, ...main && { main }, ...readSettings(value) }; }
+  let identity: Partial<ProfileIdentity> = {};
+  if (['profileName', 'profileUUID', 'profileColor', 'profileColorName'].some(key => Object.hasOwn(value, key))) {
+    if (typeof value.profileName !== 'string' || !value.profileName.trim() || /[\r\n]| · /.test(value.profileName)
+      || typeof value.profileUUID !== 'string' || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value.profileUUID)
+      || typeof value.profileColor !== 'string' || !/^#[a-f0-9]{6}$/i.test(value.profileColor)
+      || typeof value.profileColorName !== 'string' || !value.profileColorName.trim()) throw new Error(`Invalid profile identity: ${dir}/config.json`);
+    identity = { profileName: value.profileName, profileUUID: value.profileUUID, profileColor: value.profileColor, profileColorName: value.profileColorName };
+  }
+  try { return { compactor, subagent, ...main && { main }, ...identity, ...readSettings(value) }; }
   catch (error) { throw new Error(`Invalid profile config: ${dir}/config.json: ${error instanceof Error ? error.message : String(error)}`); }
 }
 /** What another app may change: any setting, and the compactor or subagent model. The main model follows Pi's own pick. */
-export type ConfigPatch = Partial<Omit<ProfileConfig, 'main'>>;
+export type ConfigPatch = Partial<Pick<ProfileConfig, keyof Settings | 'compactor' | 'subagent'>>;
 /** Checks a change as the settings page would; throws the first reason it can't be used. */
 export function checkPatch(patch: unknown): asserts patch is ConfigPatch {
   if (!record(patch)) throw new Error('A config change must be an object.');
@@ -120,12 +144,20 @@ export function rememberProfile(name: string) { atomicWrite(join(dataHome(), 'la
 export class ProfileBusyError extends Error {
   constructor(readonly owner: string) { super(`Profile already running: ${owner}`); }
 }
-/** POSIX keeps a socket file in the profile itself, so every Pi on the profile finds the same one whatever its TMPDIR, and Git skips it. Windows has no Unix sockets, so the profile path is hashed into a named pipe in the machine-wide pipe namespace. */
+/** Global profiles keep POSIX sockets beside their data. Local profiles use short canonical paths in a private /tmp directory;
+ * Windows hashes all profile addresses into named pipes. Every process agrees independently of TMPDIR. */
 export function profileSocket(dir: string, purpose: 'lock' | 'windows' = 'lock') {
-  if (!isWindows) return join(dir, `${purpose}.sock`);
+  if (!isWindows && basename(dir) !== 'optid' && basename(dir) !== 'optid_config') return join(dir, `${purpose}.sock`);
   // Hash the directory's real identity, so another casing, a junction or a symlink to the same profile finds the same pipe.
   let identity = resolve(dir); try { identity = realpathSync.native(identity); } catch {}
-  return `${PIPE_PREFIX}optchat-${createHash('sha256').update(identity.toLowerCase()).digest('hex').slice(0, 16)}-${purpose}`;
+  if (isWindows) return `${PIPE_PREFIX}optchat-${createHash('sha256').update(identity.toLowerCase()).digest('hex').slice(0, 16)}-${purpose}`;
+  // Project paths routinely exceed Unix socket limits. A private, stable machine-local
+  // directory works across Pi processes even when their TMPDIR values differ.
+  const root = `/tmp/optchat-${process.getuid!()}`;
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(root);
+  if (!stat.isDirectory() || stat.uid !== process.getuid!() || (stat.mode & 0o077)) throw new Error(`Unsafe OptChat socket directory: ${root}`);
+  return join(root, `${createHash('sha256').update(identity).digest('hex').slice(0, 32)}-${purpose}.sock`);
 }
 
 // sun_path is 104 bytes on macOS and 108 elsewhere, both including the NUL; a Windows named pipe path is capped at 259 characters, which for the ASCII names OptChat generates is also its byte length. Node 22 binds a truncated socket instead of failing, so the length is checked before listen.
@@ -161,7 +193,7 @@ export interface Owner { profile: string; pid: number; host: string; cwd: string
 /** How Pi describes itself on the lock, which "Profile already running: …" shows. A profile name and a host name can't contain
  * " · ", so `OWNER` reads it back even when the cwd does. */
 export const describeOwner = ({ profile, pid, host, cwd }: Owner) => `${profile} · PID ${pid} · ${host} · ${cwd}`;
-const OWNER = /^([a-z0-9_-]+) · PID (\d+) · (.*?) · ([\s\S]*)$/;
+const OWNER = /^([^\r\n]+?) · PID (\d+) · (.*?) · ([\s\S]*)$/;
 /** Who holds the profile in `dir`, without taking it; undefined when nobody does. Rejects when the holder doesn't answer within
  * 1.5 seconds or describes itself some other way, so either still counts as busy. */
 export async function profileOwner(dir: string): Promise<Owner | undefined> {

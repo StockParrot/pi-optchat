@@ -2,7 +2,7 @@ import { getMarkdownTheme, keyText, UserMessageComponent, type ExtensionAPI, typ
 import { Container, Editor, getKeybindings, Loader, Markdown, Spacer, TruncatedText, TuiAltScreen, TuiMainScreen, type Component, type TUI } from '@earendil-works/pi-tui';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import { connectWindow, type LiveState, type WindowEvent } from './window-client.ts';
-import { profilePath } from './profiles.ts';
+import { loadConfig, profilePath } from './profiles.ts';
 import { TranscriptView } from './agent-view.ts';
 import { isReport, reportBox } from './report-message.ts';
 import { statusState, windowTitle, type WindowState } from './title.ts';
@@ -85,10 +85,11 @@ class LiveTurn implements Component {
 }
 
 export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContext, profile: string, setTitle: (title: string) => void = title => ctx.ui.setTitle(title), agentId?: string, activeOnly = false) {
+  const name = loadConfig(profilePath(profile)).profileName ?? profile;
   // Each window draws with its own transcript, so nothing from an earlier window carries over.
   transcript = undefined;
   let label: string | undefined, started = false, ended = false, liveTurn: LiveTurn | undefined, live: LiveState | undefined, turn: AgentMessage[] = [];
-  const title = (state: WindowState) => setTitle(windowTitle(profile, state, label));
+  const title = (state: WindowState) => setTitle(windowTitle(name, state, label));
   const display = (text: string, details: Details = {}) => pi.sendMessage<Details>({ customType: 'optchat-connected', content: text, display: true, details }, { triggerTurn: false });
   const refresh = () => { if (liveTurn) { liveTurn.turn = turn; liveTurn.live = live; liveTurn.update(); } };
   /** A reply moves into the chat once all its tool calls have results, as Pi's own chat does when a tool finishes. */
@@ -104,7 +105,7 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
   const connection = await connectWindow(profilePath(profile), event => {
     if (event.name === 'started') {
       label = event.title; started = true; showLive(); title('working');
-      ctx.ui.setStatus('optchat', `OptChat: ${profile} · ${agentId ? 'attached' : 'connected'} agent ${event.text}${label ? ` · ${label}` : ''} · /complete`);
+      ctx.ui.setStatus('optchat', `OptChat: ${name} · ${agentId ? 'attached' : 'connected'} agent ${event.text}${label ? ` · ${label}` : ''} · /complete`);
     } else if (event.name === 'status') {
       live = event.live; refresh();
       // The tab says working exactly when the spinner spins.
@@ -121,13 +122,13 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
       display(event.text, { from: event.from });
       if (event.name === 'finished') {
         ended = true; hideLive(); title('done');
-        ctx.ui.setStatus('optchat', `OptChat: ${profile} · conversation ended · /complete to exit`);
+        ctx.ui.setStatus('optchat', `OptChat: ${name} · conversation ended · /complete to exit`);
       } else refresh();
     }
   }, () => {
     if (ended) return;
     ended = true; commit(); hideLive();
-    ctx.ui.setStatus('optchat', `OptChat: ${profile} · disconnected`); title('disconnected');
+    ctx.ui.setStatus('optchat', `OptChat: ${name} · disconnected`); title('disconnected');
     ctx.ui.notify(agentId ? 'Detached from the background agent. Closing this window does not stop it; no local agent will run here.'
       : 'Connection closed. If you sent a task here, the main agent gets its handoff when the profile next opens. Use /new to start over: once a profile is chosen as for any new session, a profile still open elsewhere offers Connect again, and a free one opens here.', 'info');
   });
@@ -141,8 +142,8 @@ export async function openConnectedWindow(pi: ExtensionAPI, ctx: ExtensionContex
       throw error;
     }
   } else {
-    ctx.ui.setStatus('optchat', `OptChat: ${profile} · connected window · send a task to start`); title('waiting');
-    display(`Connected to ${profile}'s original window. Messages here go to one subagent using the profile's subagent model. /tell-main sends a message to the main agent; /complete ends this conversation and sends a handoff. Closing this window interrupts it.`);
+    ctx.ui.setStatus('optchat', `OptChat: ${name} · connected window · send a task to start`); title('waiting');
+    display(`Connected to ${name}'s original window. Messages here go to one subagent using the profile's subagent model. /tell-main sends a message to the main agent; /complete ends this conversation and sends a handoff. Closing this window interrupts it.`);
   }
   const failed = (what: string) => (error: unknown) => ctx.ui.notify(`Could not ${what}: ${error instanceof Error ? error.message : String(error)}`, 'error');
   /** The agent runs in the original window, so Esc and Alt+Up go there; only at the chat's editor, so dialogs and autocomplete keep them. */

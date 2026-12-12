@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, type AssistantMessage } from '@earendil-works/pi-ai';
@@ -11,6 +11,7 @@ import { createProfile, lastProfile, loadConfig, lockProfile, profilePath, remem
 import { textContent } from '../src/transcript.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
+import { localProfilePath } from '../src/local-profile.ts';
 
 // Short paths: the profile lock socket has a ~103-byte limit on macOS. Windows uses a hashed named pipe, so any directory fits.
 const root = mkdtempSync(process.platform === 'win32' ? join(tmpdir(), 'oc-headless-') : '/tmp/oc-headless-');
@@ -73,8 +74,46 @@ async function headless(mode: 'print' | 'rpc', options: { flag?: string; bound?:
   };
   const bindings = () => manager.getEntries().flatMap(e => e.type === 'custom' && e.customType === 'optchat.profile' ? [e.data] : []);
   const close = async () => { await session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' }); session.dispose(); };
-  return { ask, bindings, close, errors, notes, sent, entries: () => manager.getEntries() };
+  return { dir, ask, bindings, close, errors, notes, sent, entries: () => manager.getEntries() };
 }
+
+test('explicit local selection works in print/RPC with a flag or first command, and the persona names the prompt', async () => {
+  for (const mode of ['print', 'rpc'] as const) for (const via of ['flag', 'command'] as const) {
+    const pi = await headless(mode, via === 'flag' ? { flag: 'local' } : {});
+    try {
+      if (via === 'command') {
+        assert.ok(!existsSync(localProfilePath(pi.dir)));
+        await pi.ask('/optchat profile local');
+      }
+      const dir = localProfilePath(pi.dir), config = loadConfig(dir);
+      assert.deepEqual(pi.bindings(), [{ name: dir }]);
+      assert.ok(config.profileName && config.profileUUID);
+      assert.match(await pi.ask('Hello local') ?? '', /OK to:/);
+      assert.ok(pi.sent[0].includes(`You are OptChat/${config.profileName}, an AI agent`));
+      assert.ok(!pi.sent[0].includes('You are OptChat/optid,'));
+      assert.deepEqual(pi.errors, []);
+    } finally { await pi.close(); }
+  }
+});
+
+test('a local flag conflicting with an existing binding fails before creating any project data', async () => {
+  const pi = await headless('rpc', { flag: 'local', bound: 'work' });
+  try {
+    assert.ok(pi.errors.some(error => error.includes('Session belongs to work')));
+    assert.ok(!existsSync(localProfilePath(pi.dir)));
+  } finally { await pi.close(); }
+});
+
+test('a failed local-profile command blocks later prompts rather than falling back to memoryless Pi', async () => {
+  const pi = await headless('rpc');
+  try {
+    mkdirSync(localProfilePath(pi.dir)); // An unrelated directory must not be overwritten.
+    await pi.ask('/optchat profile local');
+    await pi.ask('MUST_NOT_RUN_WITHOUT_MEMORY');
+    assert.deepEqual(pi.sent, []);
+    assert.ok(pi.notes.some(note => note.includes('config.json')));
+  } finally { await pi.close(); }
+});
 
 test('a headless run without a binding or --optchat-profile is plain Pi: it answers, and no profile is picked or created', async () => {
   for (const mode of ['print', 'rpc'] as const) {

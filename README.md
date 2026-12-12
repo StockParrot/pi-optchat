@@ -33,11 +33,32 @@ To uninstall, run `pi remove git:github.com/jonaslsaa/pi-optchat`. Profile data 
 2. Choose **+ Create profile** and name it, for example `work`.
 3. Chat normally.
 
-The footer shows the active profile. Memory follows the profile across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's once its session has a message. Other new sessions open `OPTCHAT_PROFILE` if set (`OPTCHAT_PROFILE=work pi`, interactive Pi only), or your only profile, else show the picker with the last-used profile first. `/optchat profile` always shows the picker.
+The footer shows the active profile. Global profiles follow you across directories and Pi sessions. Resumed sessions restore their profile, and `/new` keeps the window's once its session has a message. Other new sessions open `OPTCHAT_PROFILE` if set (`OPTCHAT_PROFILE=work pi`, interactive Pi only), else show the picker with **local profile** first, followed by global profiles (last-used first). The local option is offered even when there is only one global profile. `/optchat profile` always shows the picker.
+
+### Local project profiles (local feature)
+
+Select **local profile** to create or reuse `./optid/` in the current project.
+It holds that project's entire OptChat profile: memory, view, config, instructions,
+imports, runs and backtrack snapshots. Other projects' local profiles do not enter
+the global list. Its persona has its own generated name (for example **Blue Robin**),
+UUID and color in `config.json`; `optid` is only the directory name.
+
+The editable generator files live at `$OPTCHAT_HOME/profiles/optid_config/`
+(`~/.optchat/profiles/optid_config/` by default). `names.json` and `colors.json`
+allocate an unused identity; `fills.json` and `AGENTSgen.md` mix and match the
+persona using `{{shoes}}`-style placeholders. Existing personas and generator
+edits survive updates. See [the generator guide](src/profile-seeds/README.md)
+for adding fills, conditional choices, the name registry and moving profiles.
+
+`pi --optchat-profile local` and `/optchat profile local` explicitly select the
+current project, including in print/RPC mode. An unbound headless run without
+that choice stays plain Pi and creates nothing. An existing directory that is
+not a valid local profile is refused, never replaced. Add `optid/` to your
+project's `.gitignore` if the repository is shared: it contains private history.
 
 ### Headless and RPC
 
-- `pi -p`, `--mode rpc` and other extensions' runners need `--optchat-profile work`; `OPTCHAT_PROFILE` and a lone profile apply to interactive Pi only. Without it (and without a saved profile in a resumed session) the run is plain Pi with no OptChat memory.
+- `pi -p`, `--mode rpc` and other extensions' runners need `--optchat-profile work` (or `local`); `OPTCHAT_PROFILE` applies to interactive Pi only. Without a flag or saved profile binding, the run is plain Pi with no OptChat memory.
 - In hosts that create sessions themselves (Pi Web), send `/optchat profile work` as the first message of a new session.
 - If the profile is open in another Pi, `pi -p` joins it as a connected window by default, and so does an RPC session (one T3 Code thread or OptChat app window per process), with its agent running in its own process; `--optchat-connect auto|join|off` controls this.
 
@@ -129,7 +150,7 @@ Compression and subagents make extra model requests with your provider credentia
 | Turn refresh threshold | 30% | Once the current turn's verbatim messages pass this share of the model's context window, they move into memory and the turn goes on with a fresh window (see [Good to know](#good-to-know)). Type 30, 30% or 0.3. 0% is off, as in the recipe. Applies from the next call. |
 | Summaries at once | 8 | Summaries built at once, by chat compaction and by an import, 1 to 64. With N at once, a summary can see up to N−1 lines not summarized yet before it, so higher is faster but a little less accurate (at 8 that costs about 0.8 points per summary, #108). Higher also hits your provider's rate limits harder (the compactor retries what is refused), so if your provider caps parallel requests, set it below that cap so the main turn has room. Applies to the next import, and to chat once the profile opens again. A `config.json` that still says `importJobs` keeps its value. |
 
-Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once), except Meaty budget, which also accepts 0; Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults.
+Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once), except Meaty budget, which also accepts 0; Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults and are saved explicitly when its owner opens the profile under lock. Existing choices are preserved; read-only config access does not write.
 
 **Upgrading from 0.6.x:** subagent levels used to be fixed at 3 and now default to 1, so subagents no longer start their own subagents until you set Subagent levels to 2 or 3.
 

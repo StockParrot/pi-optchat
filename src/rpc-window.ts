@@ -35,6 +35,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
   const ended = ctx.sessionManager.getBranch().findLast(entry => entry.type === 'custom' && entry.customType === COMPLETED_TYPE);
   const after = ended ? Date.parse(ended.timestamp) : undefined;
   if (!existsSync(dir)) throw new Error(`Profile ${profile} does not exist.`);
+  const name = loadConfig(dir).profileName ?? profile;
   /** `read`: the files' fingerprint when `memory` was read, taken before it, so a change meanwhile is read next time. */
   let read = fingerprint(memoryDirectory(dir)), memory = await readMemory(memoryDirectory(dir));
   const refresh = async () => {
@@ -59,7 +60,7 @@ export async function openRemoteWindow(pi: ExtensionAPI, ctx: ExtensionContext, 
     if (closed) return; // Pi's context is gone with the session.
     const show = (key: string, text: string) => { if (shown.get(key) !== text) { shown.set(key, text); ctx.ui.setStatus(key, text); } };
     if (ctx.mode === 'rpc') show(ROLE_STATUS, JSON.stringify({ role: 'window', profile, id, connected: !!connection, completed, ...(after === undefined ? {} : { after }) } satisfies Role));
-    show('optchat', `OptChat: ${profile} · ${completed ? 'completed' : `connected window${connection ? '' : ' · main window not reachable'}`}`);
+    show('optchat', `OptChat: ${name} · ${completed ? 'completed' : `connected window${connection ? '' : ' · main window not reachable'}`}`);
   };
   /** `required`: only when the window opens with --optchat-connect join; later it falls back to the queue like any window. */
   const connect = async (required = false) => {

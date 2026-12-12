@@ -12,14 +12,16 @@ import { readMemory } from '../src/memory.ts';
 import { textContent } from '../src/transcript.ts';
 import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
+import { ensureLocalProfile } from '../src/local-profile.ts';
 
-test('/backtrack restores the full main profile and replaces Pi context without asking the model', async () => {
+for (const local of [false, true]) test(`/backtrack restores the full ${local ? 'local' : 'global'} main profile and replaces Pi context without asking the model`, async () => {
   const root = mkdtempSync('/tmp/oc-bti-'), oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(root, 'home');
   let host: AgentSessionRuntime | undefined;
   try {
-    createProfile('fixture');
-    const profile = profilePath('fixture'), choice = { provider: 'fixture', model: 'fixture', thinking: 'off' as const };
+    if (!local) createProfile('fixture');
+    const ref = local ? await ensureLocalProfile(root) : 'fixture';
+    const profile = profilePath(ref), choice = { provider: 'fixture', model: 'fixture', thinking: 'off' as const };
     saveConfig(profile, { ...loadConfig(profile), compactor: choice, subagent: choice });
     const runtime = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, modelsStorePath: join(root, 'models.json'), refreshOnCreate: false });
     const sent: string[] = [], errors: string[] = [], notes: string[] = [];
@@ -45,7 +47,7 @@ test('/backtrack restores the full main profile and replaces Pi context without 
         sessionManager: options.sessionManager, sessionStartEvent: options.sessionStartEvent, tools: [] });
       return { ...created, services: { cwd: root, agentDir: options.agentDir, modelRuntime: runtime, settingsManager, resourceLoader, diagnostics: [] }, diagnostics: [] };
     };
-    const manager = SessionManager.inMemory(root); manager.appendCustomEntry('optchat.profile', { name: 'fixture' });
+    const manager = SessionManager.inMemory(root); manager.appendCustomEntry('optchat.profile', { name: ref });
     host = await createAgentSessionRuntime(create, { cwd: root, agentDir: join(root, 'agent'), sessionManager: manager });
     const current = host;
     const bind = async (session: typeof current.session) => {
@@ -96,7 +98,7 @@ test('/backtrack restores the full main profile and replaces Pi context without 
     const beforeBlocked = sent.length;
     await ask('MUST_NOT_LEAK'); assert.equal(sent.length, beforeBlocked);
     cancelNext = false;
-    await current.newSession({ setup: async manager => { manager.appendCustomEntry('optchat.profile', { name: 'fixture' }); } });
+    await current.newSession({ setup: async manager => { manager.appendCustomEntry('optchat.profile', { name: ref }); } });
     await ask('AFTER_REOPEN');
     assert.doesNotMatch(sent.at(-1)!, /CLEAN_FUTURE|MUST_NOT_LEAK/);
     assert.deepEqual(errors, []);

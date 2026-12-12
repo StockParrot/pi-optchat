@@ -1,6 +1,6 @@
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -9,6 +9,7 @@ import optchat from '../src/index.ts';
 import { Memory } from '../src/memory.ts';
 import { checkSocketPath, createProfile, isWindows, loadConfig, lockProfile, profilePath, profileSocket, saveConfig, SOCKET_PATH_LIMIT } from '../src/profiles.ts';
 import { removeDir } from './support.ts';
+import { localConfigPath, localProfilePath } from '../src/local-profile.ts';
 
 const agentDir = process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'optchat-agent-'));
 after(() => removeDir(agentDir));
@@ -243,9 +244,12 @@ async function withHome(prefix: string, body: (dir: string, sessions: Session[])
   }
 }
 
-test('a lone profile opens without the picker', () => withHome('optchat-solo-', async (dir, sessions) => {
+test('a fresh launch offers local profile even with a lone global profile', () => withHome('optchat-solo-', async (dir, sessions) => {
   createProfile('solo');
-  const { session, titles, errors } = await start(dir, noPicker); sessions.push(session);
+  const { session, titles, errors } = await start(dir, { select: async (_title, options) => {
+    assert.deepEqual(options, ['local profile', 'solo', '+ Create profile']);
+    return 'solo';
+  } }); sessions.push(session);
   assert.deepEqual(errors, []);
   assert.equal(titles[0], 'π solo');
 }));
@@ -259,6 +263,36 @@ test('/new keeps the profile of the session it replaces', () => withHome('optcha
   sessions.push(session);
   assert.deepEqual(errors, []);
   assert.equal(titles[0], 'π work');
+}));
+
+test('the local picker creates only on selection, displays its persona and /new keeps its address', () => withHome('oc-local-ui-', async (dir, sessions) => {
+  createProfile('ranger'); createProfile('exec');
+  const cancelled = await start(dir, { select: async (_title, options) => {
+    assert.deepEqual(options, ['local profile', 'exec', 'ranger', '+ Create profile']);
+    return undefined;
+  } });
+  sessions.push(cancelled.session);
+  assert.ok(!existsSync(localProfilePath(dir)) && !existsSync(localConfigPath()), 'opening a picker creates no local data');
+  const chosen = await start(dir, { select: async () => 'local profile' });
+  sessions.push(chosen.session);
+  const ref = localProfilePath(dir), identity = loadConfig(ref);
+  assert.deepEqual(chosen.errors, []);
+  assert.equal(chosen.titles[0], `π ${identity.profileName}`);
+  assert.ok(chosen.manager.getEntries().some(e => e.type === 'custom' && e.customType === 'optchat.profile' && (e.data as { name: string }).name === ref));
+  chosen.manager.appendMessage({ role: 'user', content: 'earlier local turn', timestamp: Date.now() });
+  await chosen.session.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' });
+  const again = await start(dir, noPicker, undefined, false, { type: 'session_start', reason: 'new', previousSessionFile: chosen.manager.getSessionFile() });
+  sessions.push(again.session);
+  assert.deepEqual(again.errors, []);
+  assert.equal(again.titles[0], `π ${identity.profileName}`);
+  assert.equal(loadConfig(ref).profileUUID, identity.profileUUID);
+  const child = join(dir, 'nested'); mkdirSync(child);
+  const nested = await start(child, { select: async (_title, options) => {
+    assert.deepEqual(options, ['local profile', 'exec', 'ranger', '+ Create profile']);
+    return undefined;
+  } });
+  sessions.push(nested.session);
+  assert.ok(!existsSync(localProfilePath(child)), 'a parent optid is not reused for a different project');
 }));
 
 test('OPTCHAT_PROFILE picks among several profiles, and a missing one warns and falls back to the picker', () => withHome('optchat-env-', async (dir, sessions) => {
@@ -282,9 +316,9 @@ test('Back from a lone busy profile shows the picker instead of retrying it', ()
   createProfile('busy');
   const unlock = await lockProfile(profilePath('busy'), 'busy · PID 1 · elsewhere');
   try {
-    const asked: string[] = [], picks = ['Back', undefined];
+    const asked: string[] = [], picks = ['busy', 'Back', undefined];
     const { session } = await start(dir, { select: async title => { asked.push(title.split('\n')[0]); return picks.shift(); } });
     sessions.push(session);
-    assert.deepEqual(asked, ['busy is open in another window', 'OptChat profile']);
+    assert.deepEqual(asked, ['OptChat profile', 'busy is open in another window', 'OptChat profile']);
   } finally { await unlock(); }
 }));

@@ -1,0 +1,27 @@
+{
+  "age": ["late teens", "early twenties", "mid twenties", "late twenties", "early thirties"],
+  "gender": ["woman", "man"],
+  "makeup": ["subtle", "well-done", "bold"],
+  "beard": ["scraggly", "well-kept", "full", "short"],
+  "skinDetail": {
+    "by": "gender",
+    "choices": {
+      "woman": ["a few freckles", "clear skin", "a faint scar", "{{makeup}} makeup"],
+      "man": ["a few freckles", "clear skin", "a faint scar", "a {{beard}} beard"]
+    }
+  },
+  "eyebrows": ["dark", "light", "thick", "thin", "arched"],
+  "face": ["expressive", "angular", "round", "delicate", "impassive"],
+  "shoes": ["boots", "sneakers", "loafers", "sandals", "canvas shoes"],
+  "pants": {
+    "by": "gender",
+    "choices": {
+      "woman": ["cargo pants", "jeans", "chinos", "shorts", "a skirt"],
+      "man": ["cargo pants", "jeans", "chinos", "shorts", "loose trousers"]
+    }
+  },
+  "shirt": ["a tank top", "a T-shirt", "a button-up shirt", "a sweater", "a hoodie"],
+  "hairLength": ["short", "medium-length", "long", "shoulder-length", "cropped"],
+  "hairTexture": ["straight", "wavy", "curly", "coily", "messy"],
+  "speakingHabit": ["gesticulate", "tilt your head", "raise an eyebrow", "fidget with your hands", "shift your weight"]
+}

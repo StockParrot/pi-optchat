@@ -9,7 +9,7 @@ import type { Component } from '@earendil-works/pi-tui';
 import optchat from '../src/index.ts';
 import { Children } from '../src/agents.ts';
 import { Memory } from '../src/memory.ts';
-import { createProfile, defaults, loadConfig, memoryDirectory, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
+import { completeConfig, createProfile, defaults, loadConfig, memoryDirectory, profilePath, saveConfig, type ProfileConfig } from '../src/profiles.ts';
 import { SETTING_KEYS } from '../src/settings.ts';
 import { settingsPage } from '../src/settings-page.ts';
 import { updateConfig } from '../src/files.ts';
@@ -69,6 +69,27 @@ test('a config.json from before settings existed loads with the defaults, and se
       writeFileSync(join(dir, 'config.json'), JSON.stringify({ ...changed, [key]: value }));
       assert.throws(() => loadConfig(dir), /Invalid profile config/, `${key}: ${value}`);
     }
+  } finally { removeDir(dir); }
+});
+
+test('opening an old config persists missing settings without changing explicit values or extension keys', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oc-config-migrate-'));
+  try {
+    const file = join(dir, 'config.json');
+    writeFileSync(file, JSON.stringify({ compactor: defaults.compactor, subagent: defaults.subagent, meatyExchange: false, importJobs: 3, futureKey: 'keep' }));
+    completeConfig(dir);
+    const text = readFileSync(file, 'utf8'), saved = JSON.parse(text);
+    assert.equal(saved.meatyExchange, false);
+    assert.equal(saved.meatyBudget, 100000);
+    assert.equal(saved.jobs, 3);
+    assert.equal(saved.futureKey, 'keep');
+    for (const key of SETTING_KEYS) assert.ok(Object.hasOwn(saved, key), key);
+    completeConfig(dir);
+    assert.equal(readFileSync(file, 'utf8'), text, 'migration is idempotent');
+    saved.meatyBudget = -1;
+    writeFileSync(file, JSON.stringify(saved));
+    assert.throws(() => completeConfig(dir), /Invalid profile config/);
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).meatyBudget, -1, 'invalid files are not rewritten');
   } finally { removeDir(dir); }
 });
 
