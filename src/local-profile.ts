@@ -65,8 +65,9 @@ export async function ensureLocalProfile(cwd: string, home = dataHome()): Promis
     initializeLocalConfig(home);
     const registryFile = join(configDir, 'registry.json'), registry = readRegistry(registryFile);
     if (existsSync(dir)) {
+      const before = JSON.stringify(registry);
       register(registry, localIdentity(dir), folder);
-      atomicWrite(registryFile, JSON.stringify(registry, null, 2) + '\n');
+      if (JSON.stringify(registry) !== before) atomicWrite(registryFile, JSON.stringify(registry, null, 2) + '\n');
       return dir;
     }
     const names: unknown = JSON.parse(readFileSync(join(configDir, 'names.json'), 'utf8'));

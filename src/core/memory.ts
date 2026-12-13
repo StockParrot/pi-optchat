@@ -504,6 +504,12 @@ export class Memory {
     if (!Number.isSafeInteger(id) || !this.root[id]) throw new Error(`No message ${id}.`);
     return new Date(this.root[id].date).toString();
   }
+  /** Local backtrack's async capture must acknowledge the log before dropping
+   * its input receipt. Does not change ordinary scheduling or store semantics. */
+  async flushWrites() {
+    while (this.writing) await this.writing;
+    if (this.failed) throw new Error(`Memory could not be saved: ${this.failed}`);
+  }
   async close() {
     this.stopped = true; this.controller.abort(); clearTimeout(this.retryTimer);
     this.emit(); await Promise.allSettled(this.busy.values()); await this.writing;

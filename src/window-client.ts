@@ -1,7 +1,8 @@
+import { patchConfigAsync } from './runtime-persistence.ts';
 import { createConnection, type Socket } from 'node:net';
 import type { AssistantMessage, ToolResultMessage } from '@earendil-works/pi-ai';
 import { record } from './core/cache.ts';
-import { checkPatch, loadConfig, lockProfile, patchConfigFile, ProfileBusyError, profileSocket, type ConfigPatch, type ProfileConfig } from './profiles.ts';
+import { checkPatch, loadConfig, lockProfile, ProfileBusyError, profileSocket, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 
 // The connected-window protocol and its client, without Pi: Pi's windows use it, and so can another app through pi-optchat/files.
 // The server is serveWindows in window-bridge.ts, in the Pi that owns the profile.
@@ -195,7 +196,7 @@ export async function updateConfig(profileDirectory: string, patch: ConfigPatch)
     throw error;
   });
   if (unlock) {
-    try { return patchConfigFile(profileDirectory, patch); }
+    try { return await patchConfigAsync(profileDirectory, patch); }
     finally { await unlock(); }
   }
   const connection = await connectWindow(profileDirectory, () => {}, () => {}).catch((error: unknown) => {

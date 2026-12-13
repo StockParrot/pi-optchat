@@ -77,6 +77,16 @@ export function applyConfig(dir: string, config: ProfileConfig, patch: Partial<P
   saveConfig(dir, { ...config, ...patch });
   Object.assign(config, patch);
 }
+/** Worker-side Settings exception: validate before publication, merge against
+ * the latest disk state and retain keys from a newer version of the harness. */
+export function saveConfigPatch(dir: string, fallback: ProfileConfig, patch: Partial<ProfileConfig>) {
+  const file = join(dir, 'config.json');
+  const raw: unknown = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : fallback;
+  if (!record(raw)) throw new Error(`Invalid profile config: ${file}`);
+  const next = { ...raw, ...patch }, config = parseConfig(dir, next);
+  saveConfig(dir, next as ProfileConfig);
+  return config;
+}
 export function isModelChoice(value: unknown): value is ModelChoice {
   return record(value) && typeof value.provider === 'string' && value.provider.length > 0
     && typeof value.model === 'string' && value.model.length > 0

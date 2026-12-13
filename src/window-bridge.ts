@@ -38,7 +38,7 @@ const fits = (value: unknown) => { try { return JSON.stringify(value).length < 1
 
 /** Call only while holding the profile lock. The owner hosts every child session. */
 export async function serveWindows(directory: string, children: Children, available: () => boolean,
-  report: (text: string) => Promise<void>, configure?: (patch: ConfigPatch) => void, importer?: (action: ImportAction, selection: string) => Promise<void>) {
+  report: (text: string) => Promise<void>, configure?: (patch: ConfigPatch) => void | Promise<void>, importer?: (action: ImportAction, selection: string) => Promise<void>) {
   const path = profileSocket(directory, 'windows'); checkSocketPath(path);
   removeStaleSocket(path); // A previous owner can no longer hold the profile lock.
   const ready = () => { if (!available()) throw new Error('Profile is importing or shutting down; try again when it is ready'); };
@@ -78,7 +78,7 @@ export async function serveWindows(directory: string, children: Children, availa
             let patch: unknown;
             try { patch = JSON.parse(frame.text ?? ''); } catch { patch = undefined; }
             checkPatch(patch);
-            configure(patch);
+            await configure(patch);
           } else if (frame.action === 'resume-cut-off') {
             // An RPC host's go-ahead for what interactive Pi does at every start (see index.ts).
             ready();

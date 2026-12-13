@@ -27,6 +27,7 @@ test('archives are private, bounded, explicitly partial and pruned only after th
   assert.throws(() => archives.create(() => {}), /occupied by live jobs/);
   await a.finish();
   const c = archives.create(() => {});
+  await c.close(); // async open waits for pruning; create() no longer unlinks on Pi's thread
   assert.throws(() => statSync(a.path), /ENOENT/);
   await b.finish(); await c.finish();
 });

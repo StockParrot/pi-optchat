@@ -1,5 +1,6 @@
 // Private, bounded output archives. Archival failure never makes a live process unkillable.
-import { createWriteStream, lstatSync, mkdtempSync, openSync, readdirSync, rmSync, type WriteStream } from 'node:fs';
+import { createWriteStream, open, close, write, writev, type WriteStream } from 'node:fs';
+import { lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -13,6 +14,7 @@ const PARTIAL_MARKER = Buffer.from('\n[OptChat: archive incomplete; quota, backp
 /** One extension instance owns its own archive budget and private directory. */
 export class OutputArchives {
   private directory?: string;
+  private ready: Promise<void> = Promise.resolve();
   private readonly files: OutputArchive[] = [];
   private bytes = 0;
   constructor(readonly fileLimit = ARCHIVE_BYTES, readonly totalLimit = ARCHIVES_BYTES) {}
@@ -27,39 +29,49 @@ export class OutputArchives {
   /** Keep recent completed logs; never delete a running job's archive to make room. */
   create(failed: (message: string) => void): OutputArchive {
     if (!this.directory) {
-      this.cleanOldDirectories();
-      this.directory = mkdtempSync(join(tmpdir(), `optchat-exec-${process.pid}-`)); // mode 0700
+      void this.cleanOldDirectories();
+      this.directory = join(tmpdir(), `optchat-exec-${process.pid}-${randomUUID()}`);
+      // Exclusive mkdir (no recursive/EEXIST fallback) keeps the parent private.
+      this.ready = mkdir(this.directory, { mode: 0o700 });
+      void this.ready.catch(() => {});
     }
     // Completed output is recoverable until quota pressure prunes it. Active logs are protected.
     while (this.files.length >= MAX_ARCHIVES || this.totalLimit - this.bytes < this.fileLimit) {
       const index = this.files.findIndex(file => file.completed && file.closed);
       if (index < 0) throw new Error('OptChat output archive budget occupied by live jobs; stop or finish a job first.');
       const [old] = this.files.splice(index, 1);
-      rmSync(old.path, { force: true });
+      this.ready = this.ready.then(() => rm(old.path, { force: true }));
+      void this.ready.catch(() => {});
       this.bytes -= old.bytes;
     }
     const path = join(this.directory, `${randomUUID()}.log`);
     // wx prevents following an existing path; the private parent prevents replacement by other users.
-    const fd = openSync(path, 'wx', 0o600);
-    const archive = new OutputArchive(path, createWriteStream(path, { fd, autoClose: true }), this, failed);
+    const ready = this.ready;
+    const stream = createWriteStream(path, { flags: 'wx', mode: 0o600, autoClose: true, fs: {
+      // A stream may receive bounded output before its async directory/open is
+      // ready. Existing backpressure limits still cap that queue.
+      open: (file, flags, mode, callback) => { void ready.then(() => open(file, flags, mode, callback), error => callback(error, -1)); },
+      close, write, writev,
+    } });
+    const archive = new OutputArchive(path, stream, this, failed);
     this.files.push(archive);
     return archive;
   }
 
-  private cleanOldDirectories(): void {
+  private async cleanOldDirectories(): Promise<void> {
     // Only our private, owned directories whose host PID is dead and which are over a day old.
     // A live long-running command must never lose its archive to a later Pi's cleanup.
-    for (const name of readdirSync(tmpdir())) {
+    for (const name of await readdir(tmpdir()).catch(() => [] as string[])) {
       const match = /^optchat-exec-(\d+)-[\w-]+$/.exec(name);
       if (!match) continue;
       const path = join(tmpdir(), name);
       try {
-        const stat = lstatSync(path);
+        const stat = await lstat(path);
         if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || Date.now() - stat.mtimeMs < 86_400_000) continue;
         try { process.kill(Number(match[1]), 0); continue; } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
         }
-        rmSync(path, { recursive: true, force: true });
+        await rm(path, { recursive: true, force: true });
       } catch { /* Another Pi or the OS may already have removed this old directory. */ }
     }
   }

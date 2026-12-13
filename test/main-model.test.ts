@@ -46,6 +46,8 @@ test('the main model and thinking level follow the profile', async () => {
     assert.deepEqual(first.saved(), { provider: 'fixture', model: 'plain', thinking: 'off' }, 'the first open records where Pi is, so the profile stops following Pi');
     await first.session.setModel(first.runtime.getModel('fixture', 'deep')!);
     first.session.setThinkingLevel('low');
+    // Pi emits thinking-level picks without awaiting extension handlers.
+    for (let n = 0; n < 100 && first.saved()?.thinking !== 'low'; n++) await new Promise(resolve => setTimeout(resolve, 10));
     assert.deepEqual(first.saved(), { provider: 'fixture', model: 'deep', thinking: 'low' });
     await first.close();
 

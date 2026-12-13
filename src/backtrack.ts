@@ -33,10 +33,17 @@ function safePath(path: unknown): path is string {
   return typeof path === 'string' && !/[\\\0:]/.test(path)
     && path.split('/').every(part => !!part && part !== '.' && part !== '..') && !retained.has(path.split('/')[0]);
 }
+/** Avoid a repeated-group regexp: V8 can exhaust its regexp stack on a perfectly
+ * valid multi-megabyte file. A negative character scan is linear and bounded. */
+function validBase64(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length % 4 !== 0) return false;
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
+  return !/[^A-Za-z0-9+/]/.test(value.slice(0, value.length - padding));
+}
 function readSnapshot(value: unknown): Snapshot {
   if (!record(value) || value.version !== 1 || typeof value.input !== 'string' || typeof value.childrenActive !== 'boolean'
     || !Array.isArray(value.directories) || !value.directories.every(safePath) || !Array.isArray(value.files)
-    || !value.files.every(f => record(f) && safePath(f.path) && typeof f.data === 'string' && /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(f.data)))
+    || !value.files.every(f => record(f) && safePath(f.path) && validBase64(f.data)))
     throw new Error('Invalid backtrack snapshot.');
   const snapshot = value as unknown as Snapshot;
   const paths = [...snapshot.directories, ...snapshot.files.map(f => f.path)], files = new Set(snapshot.files.map(f => f.path));
@@ -67,7 +74,8 @@ function saveStack(dir: string, keep: string[]) {
   for (const name of readdirSync(history(dir))) if (name.endsWith('.json.gz') && validId(name.slice(0, -8)) && !keep.includes(name.slice(0, -8)))
     rmSync(join(history(dir), name));
 }
-/** Synchronous FileStore writes and this synchronous copy cannot interleave with a summarizer callback. */
+/** Synchronous implementation for offline callers and the persistence worker.
+ * The live harness must use snapshotBacktrackAsync under its SnapshotGuard. */
 export function snapshotBacktrack(dir: string, input: string, childrenActive = false) {
   if (existsSync(join(history(dir), 'restore.gz'))) throw new Error('A backtrack restore is pending; restart Pi to finish it.');
   const previous = stack(dir), contents = entries(dir), id = randomUUID();

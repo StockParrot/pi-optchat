@@ -1,7 +1,8 @@
 import { Container, fuzzyFilter, getKeybindings, Input, SelectList, SettingsList, Spacer, Text, type Component, type SelectItem, type SettingItem } from '@earendil-works/pi-tui';
 import { DynamicBorder, type ExtensionContext, type Theme } from '@earendil-works/pi-coding-agent';
-import { applyConfig, defaults, THINKING, type ModelChoice, type ProfileConfig } from './profiles.ts';
+import { defaults, THINKING, type ModelChoice, type ProfileConfig } from './profiles.ts';
 import { invalid, isNumberKey, percent, SETTING_KEYS, SETTINGS, type NumberKey, type SettingKey } from './settings.ts';
+import { applyConfigAsync } from './runtime-persistence.ts';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 
 type Role = 'compactor' | 'subagent';
@@ -25,6 +26,7 @@ interface Options {
   models: { name: string; thinking: readonly ThinkingLevel[] }[];
   /** The profile's directory, where a change is saved. */
   dir: string;
+  onSaving?: () => void;
 }
 
 /** A titled step inside the page: what it changes, the control, and its keys. */
@@ -112,11 +114,27 @@ class ModelStep extends Container {
   handleInput(data: string) { this.active.handleInput(data); }
 }
 
-/** Saves a change to the profile config and applies it in memory; returns the reason if it couldn't be written. */
-function update(o: Options, patch: Partial<ProfileConfig>) {
-  try { applyConfig(o.dir, o.config, patch); }
-  catch (error) { return `Could not save: ${error instanceof Error ? error.message : String(error)}`; }
-  return undefined;
+/** Own every asynchronous save, including errors after the dialog has returned
+ * focus to the editor. Commands await settled() before claiming success. */
+function saves(o: Options) {
+  const pending = new Set<Promise<void>>(), failures: string[] = [];
+  return {
+    add(patch: Partial<ProfileConfig>, done: (problem?: string) => void) {
+      o.onSaving?.();
+      const task = applyConfigAsync(o.dir, o.config, patch).then(() => done(), error => {
+        const problem = `Could not save: ${error instanceof Error ? error.message : String(error)}`;
+        failures.push(problem); done(problem);
+      });
+      pending.add(task);
+      void task.then(() => pending.delete(task), error => {
+        failures.push(String(error)); pending.delete(task);
+      });
+    },
+    async settled() {
+      while (pending.size) await Promise.all([...pending]);
+      if (failures.length) throw new Error(failures.join('\n'));
+    },
+  };
 }
 /** Bordered, titled like Pi's own dialogs. */
 export function frame(theme: Theme, title: string, profile: string | undefined, body: Component[]) {
@@ -128,14 +146,34 @@ export function frame(theme: Theme, title: string, profile: string | undefined, 
 
 /** The page itself: Pi's settings list over this profile's config, one row per setting, saved on change. */
 export function settingsPage(theme: Theme, o: Options, close: () => void, redraw = () => {}) {
-  const { config } = o;
+  // Draft values are immediate UI feedback, not a durable-save acknowledgement.
+  const config = structuredClone(o.config), writes = saves(o);
+  const revisions = new Map<string, number>();
   const notice = new Text('', 2, 0);
   const marker = (same: boolean, fallback: string) => theme.fg('dim', same ? '  default' : `  default ${fallback}`);
   const value = (key: SettingKey, current: number | boolean) => `${show(key, current)}${marker(current === SETTINGS[key].default, show(key, SETTINGS[key].default))}`;
   const apply = (patch: Partial<ProfileConfig>, what: string, applies: string) => {
-    const problem = update(o, patch);
-    if (!problem) notice.setText(theme.fg('success', `Saved ${what}. `) + theme.fg('muted', applies));
-    return problem;
+    Object.assign(config, patch);
+    const keys = Object.keys(patch), revision = Math.max(0, ...revisions.values()) + 1;
+    for (const key of keys) revisions.set(key, revision);
+    notice.setText(theme.fg('muted', `Saving ${what}…`));
+    writes.add(patch, problem => {
+      if (problem) {
+        // A failed older save must not roll back a newer pending UI choice.
+        for (const key of keys) if (revisions.get(key) === revision) {
+          Object.assign(config, { [key]: o.config[key as keyof ProfileConfig] });
+          if (key === 'compactor' || key === 'subagent') list.updateValue(key, modelValue(theme, key, config[key]));
+          else if (SETTING_KEYS.includes(key as SettingKey)) {
+            const setting = key as SettingKey; list.updateValue(key, value(setting, config[setting]));
+          }
+        }
+        notice.setText(theme.fg('error', problem));
+      } else if (revision === Math.max(...revisions.values())) {
+        notice.setText(theme.fg('success', `Saved ${what}. `) + theme.fg('muted', applies));
+      }
+      redraw();
+    });
+    return undefined;
   };
   const models = (['compactor', 'subagent'] as const).map((role): SettingItem => {
     const { label, description, applies } = ROLES[role];
@@ -173,22 +211,35 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
   const page = frame(theme, 'OptChat settings', o.profile, [
     new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Previous exchange, Meaty exchange, Summary size tolerance and Turn refresh threshold'), 1, 0),
     new Spacer(1), list, notice]);
-  return Object.assign(page, { handleInput: (data: string) => { notice.setText(''); list.handleInput(data); redraw(); } });
+  return Object.assign(page, { saved: () => writes.settled(), handleInput: (data: string) => { list.handleInput(data); redraw(); } });
 }
 
-/** Just the settings page's model step, for /optchat model and /optchat agents model: closes with the saved choice, or nothing on Esc. */
+/** Standalone step: closes with the selected choice immediately. The command
+ * awaits saved() before acknowledging persistence; Esc returns no choice. */
 export function modelPicker(theme: Theme, role: Role, o: Options, close: (choice?: ModelChoice) => void, redraw = () => {}) {
+  const writes = saves(o);
   const step = new ModelStep(theme, role, o.models, o.config[role], choice => {
-    const problem = update(o, { [role]: choice });
-    if (!problem) close(choice);
-    return problem;
+    writes.add({ [role]: choice }, () => {});
+    // Restore the editor immediately. The enclosing command awaits writes and
+    // only then prints its success notice; I/O never holds keyboard/rendering.
+    close(choice);
+    return undefined;
   }, () => close());
-  return Object.assign(frame(theme, 'OptChat', o.profile, [new Spacer(1), step]), { handleInput: (data: string) => { step.handleInput(data); redraw(); } });
+  return Object.assign(frame(theme, 'OptChat', o.profile, [new Spacer(1), step]), { saved: () => writes.settled(), handleInput: (data: string) => { step.handleInput(data); redraw(); } });
 }
 
-export function showSettings(ctx: ExtensionContext, o: Options) {
-  return ctx.ui.custom<void>((tui, theme, _keys, done) => settingsPage(theme, o, () => done(undefined), () => tui.requestRender()));
+export async function showSettings(ctx: ExtensionContext, o: Options) {
+  let page: ReturnType<typeof settingsPage> | undefined;
+  try {
+    await ctx.ui.custom<void>((tui, theme, _keys, done) => page = settingsPage(theme, { ...o, onSaving: () => ctx.ui.setStatus('optchat.save', 'Saving settings…') }, () => done(undefined), () => tui.requestRender()));
+    await page?.saved();
+  } finally { ctx.ui.setStatus('optchat.save', undefined); }
 }
-export function showModelPicker(ctx: ExtensionContext, role: Role, o: Options) {
-  return ctx.ui.custom<ModelChoice | undefined>((tui, theme, _keys, done) => modelPicker(theme, role, o, done, () => tui.requestRender()));
+export async function showModelPicker(ctx: ExtensionContext, role: Role, o: Options) {
+  let page: ReturnType<typeof modelPicker> | undefined;
+  try {
+    const choice = await ctx.ui.custom<ModelChoice | undefined>((tui, theme, _keys, done) => page = modelPicker(theme, role, { ...o, onSaving: () => ctx.ui.setStatus('optchat.save', 'Saving model…') }, done, () => tui.requestRender()));
+    await page?.saved();
+    return choice;
+  } finally { ctx.ui.setStatus('optchat.save', undefined); }
 }

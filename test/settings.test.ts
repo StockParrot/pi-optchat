@@ -226,7 +226,7 @@ test('the previous exchange can be turned off, and its size limit is the profile
   }
 });
 
-test('the settings page saves a valid number and explains an invalid one', () => {
+test('the settings page saves a valid number and explains an invalid one', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-page-'));
   try {
     const config: ProfileConfig = { ...defaults, compactor: { provider: 'anthropic', model: 'claude-haiku-4-5', thinking: 'low' } };
@@ -240,6 +240,8 @@ test('the settings page saves a valid number and explains an invalid one', () =>
     type('\x7f', 'x', '\r');
     assert.match(page.render(100).join('\n'), /must be a whole number of 1 or more/);
     type('\x7f', '3', '\r');
+    assert.match(page.render(100).join('\n'), /Saving subagent levels 3/);
+    await page.saved();
     assert.equal(config.subagentLevels, 3);
     assert.equal(JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8')).subagentLevels, 3);
     assert.match(page.render(100).join('\n'), /Subagent levels\s+3  default 1[\s\S]*Saved subagent levels 3/);
@@ -341,7 +343,7 @@ test('Memory search turned on and off in /optchat settings adds and removes the 
   }
 });
 
-test('the thinking step offers only levels the model takes, so Sonnet 5.5 has no "off" that would run at high effort', () => {
+test('the thinking step offers only levels the model takes, so Sonnet 5.5 has no "off" that would run at high effort', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'optchat-page-'));
   try {
     const config: ProfileConfig = { ...defaults };
@@ -353,6 +355,7 @@ test('the thinking step offers only levels the model takes, so Sonnet 5.5 has no
     assert.match(step, /Thinking level[\s\S]*low[\s\S]*high/);
     assert.doesNotMatch(step, /^\W*(off|minimal)\s*$/m);
     page.handleInput('\x1b[A'); page.handleInput('\r'); // up from the current "medium" to "low"
+    await page.saved();
     assert.deepEqual(config.compactor, { provider: 'anthropic', model: 'claude-sonnet-5-5', thinking: 'low' });
   } finally { removeDir(dir); }
 });
