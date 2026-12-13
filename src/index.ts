@@ -43,6 +43,7 @@ import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 import { ensureLocalProfile, localProfilePath } from './local-profile.ts';
+import { profileIntroduction } from './profiles.ts';
 import unifiedExec from './unified-exec/index.ts';
 
 const binding = 'optchat.profile';
@@ -343,6 +344,10 @@ export default function optchat(pi: ExtensionAPI) {
       status(ctx);
       // An RPC host (the OptChat app) shows the profile itself; the banner would sit over its first prompt every start.
       if (ctx.mode !== 'rpc') ctx.ui.notify(`${brand} · ${name} · ${memory.root.length} messages\nCompactor: ${config.compactor.provider}/${config.compactor.model} (${config.compactor.thinking})`, 'info');
+      // Local personas introduce themselves to the human, not to the model. A UI
+      // notification writes neither a Pi message nor an OptChat memory entry.
+      // The same-session guard above also prevents a duplicate on RPC rebinds.
+      if (ctx.mode === 'tui' && isAbsolute(ref)) ctx.ui.notify(profileIntroduction(name, readInstructions(dir)), 'info');
       const queuedReports = [...reports];
       if (!pendingImport(dir)) {
         // Queued before handoff recovery can start a turn, so a saved window start goes in ahead of that window's handoff.

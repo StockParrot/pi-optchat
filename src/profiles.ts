@@ -133,6 +133,12 @@ export function patchConfigFile(dir: string, patch: ConfigPatch) {
   return config;
 }
 export function readInstructions(dir: string) { return readFileSync(join(dir, 'AGENTS.md'), 'utf8'); }
+/** Human-facing introduction: blank Markdown separators do not consume the three
+ * lines, and long physical-description lines stay whole rather than being clipped. */
+export function profileIntroduction(name: string, instructions: string) {
+  const preview = instructions.split(/\r?\n/).filter(line => line.trim()).slice(0, 3).join('\n\n');
+  return `${name}${preview ? `\n\n${preview}` : ''}`;
+}
 /** The profile's instructions, read again each turn, so a save applies from the next one. */
 export function saveInstructions(dir: string, text: string) { atomicWrite(join(dir, 'AGENTS.md'), text); }
 export function lastProfile() {
