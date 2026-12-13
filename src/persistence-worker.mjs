@@ -2,6 +2,23 @@
 // jobs live here: the upstream memory/journal/Settings mechanisms stay intact.
 import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
+
+// Node's default TS loader refuses files under node_modules. A narrowly scoped
+// source hook transforms only this package's worker-side algorithms, including
+// when installed/relocated. Both transformation and reads happen on this worker,
+// never the UI thread; no runtime compiler dependency or generated patch needed.
+const sourceRoot = new URL('./', import.meta.url).href;
+registerHooks({
+  load(url, context, nextLoad) {
+    if (url.startsWith(sourceRoot) && url.endsWith('.ts')) {
+      const source = stripTypeScriptTypes(readFileSync(new URL(url), 'utf8'), { mode: 'transform', sourceUrl: url });
+      return { format: 'module', source, shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
+});
 // Abandoned commands cannot retain an unbounded collection of full profiles.
 const plans = new Map();
 const allowed = {
