@@ -38,6 +38,7 @@ try {
                 assert.equal(response.success, true);
                 assert.ok(response.data.commands.some(command => command.name === 'optchat'), 'OptChat command missing');
                 assert.ok(response.data.commands.some(command => command.name === 'backtrack'), 'Local /backtrack command missing');
+                assert.ok(response.data.commands.some(command => command.name === 'unified-exec-sessions'), 'Embedded execution extension missing');
                 checked = true;
                 child.stdin.end();
             } catch (error) { failure = error; child.kill('SIGKILL'); }

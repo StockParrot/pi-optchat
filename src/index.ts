@@ -43,6 +43,7 @@ import { mainTitle, TabTitle } from './title.ts';
 import { showModelPicker, showSettings } from './settings-page.ts';
 import { showMenu } from './menu.ts';
 import { ensureLocalProfile, localProfilePath } from './local-profile.ts';
+import unifiedExec from './unified-exec/index.ts';
 
 const binding = 'optchat.profile';
 /** The profile a session is bound to; the latest binding wins. */
@@ -71,6 +72,7 @@ export const version = ((): string | undefined => {
 const brand = version ? `OptChat v${version}` : 'OptChat';
 
 export default function optchat(pi: ExtensionAPI) {
+  const execution = unifiedExec(pi);
   let active: Active | undefined;
   let remote: Awaited<ReturnType<typeof openConnectedWindow>> | undefined;
   /** `pi -p` on a profile another Pi owns: the prompt goes to a subagent in that Pi (--optchat-connect). */
@@ -234,10 +236,14 @@ export default function optchat(pi: ExtensionAPI) {
     saveReports();
   };
   const stop = async (beforeUnlock?: () => void) => {
+    stopping = true;
+    // Close owned shells and disarm wake callbacks before changing a profile or
+    // restoring /backtrack. A late completion must never enter the replacement chat.
+    await execution.cancelAll();
     remote?.close(); remote = undefined; joined?.close(); joined = undefined;
     const window = rpcWindow; rpcWindow = undefined; await window?.close();
     inspectorController?.abort(); unmountNavigation?.(); unmountNavigation = undefined;
-    stopping = true; importController?.abort(); await importTask?.catch(() => {});
+    importController?.abort(); await importTask?.catch(() => {});
     if (!active) return;
     const old = active;
     try {

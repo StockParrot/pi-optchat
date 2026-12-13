@@ -310,6 +310,32 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 â
 | Profiles, inspector, usage, import, connected windows | Not there | Added | |
 | Computer use, always-on hosting | In the recipe | Not done | |
 
+## Persistent shell execution (StockParrot fork)
+
+Main agents and subagents also have `exec_command`, `write_stdin`, `set_on_exit`,
+`kill_session` and `list_sessions`. Built-in `bash` remains available.
+
+For finite work that can run while the agent does something else:
+
+```json
+{"cmd":"npm run build","yield_time_ms":500,"on_exit":"wake"}
+```
+
+The tool returns a session ID while running. Completion wakes the owning agent
+once; it drains the final output with `write_stdin`. With `on_exit: "none"`
+(the default), there is no automatic wake. A subagent with an armed wake waits
+without model calls and remains in its active slot until it handles the result.
+Main-agent wakes are follow-ups, not forced interruption of its current turn.
+
+Processes belong to the current session: stop/profile switch/backtrack/shutdown
+terminate them and disarm callbacks. Cancelling an individual attached tool wait
+leaves its process running; use `kill_session` to terminate it explicitly.
+Portable execution uses pipes (`tty: false`), not native PTYs. Private logs are
+bounded, may contain only an initial prefix, and can be pruned; `failure_message`
+reports archival problems separately from the command's exit status.
+See [subagent details](docs/subagents.md#background-shell-jobs) and
+[implementation/provenance](src/unified-exec/README.md).
+
 ## Development
 
 ```sh

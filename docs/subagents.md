@@ -14,6 +14,33 @@ Your MCP servers (`~/.pi/agent/mcp.json`, the project's `.pi/mcp.json`) work in 
 - If MCP is off in the main session (`--no-mcp`, `-builtin:mcp` in settings, or an extension that replaces `/mcp`), it is off in subagents too.
 - Each subagent opens its own server connections (stdio servers start once per subagent) and closes them when it ends.
 
+## Background shell jobs
+
+Each child has its own embedded unified-exec registry and private log budget;
+handles are local to that child. It cannot list, write to, or kill a sibling's
+processes through these tools. This is not filesystem or operating-system isolation.
+
+Use `exec_command({cmd, yield_time_ms: 500, on_exit: "wake"})` for a finite job
+needed by the current task, then continue useful work. After the model finishes
+its other work, OptChat keeps the child in `waiting` without sending requests.
+The completion enters that child's owner queue, not the main agent or a sibling.
+It continues the task, drains final output with `write_stdin`, and reports only
+after handling the result. Direct observation of completion consumes the wake;
+`set_on_exit(..., "none")` disarms it and `kill_session` terminates and disarms it.
+
+Do not arm indefinite servers/watchers. Jobs with `on_exit: "none"` do not keep
+a finished child alive and are terminated when it ends. Stopping a child or its
+parent closes its shell registry and suppresses late callbacks. Closing/reloading
+Pi kills processes; restored agent transcripts do not resurrect shell handles.
+A resumed agent must check the saved exit/output evidence before deciding whether
+to rerun a command with side effects. Backtrack cannot undo external actions.
+
+Logs are private, capped at 4 MiB/file and 64 MiB/instance, at most 64 files.
+Quota/backpressure failures are explicit and do not kill the command. Completed
+archives may be pruned under quota pressure; dead-host directories older than a
+day are cleaned at the next archive creation. Pipes work without native packages;
+`tty: true` is deliberately unavailable in this portable release.
+
 ## Titles
 
 A spawn task may carry a `title`, a short label the agent writes for you. The Agents page, the agent view, the agent picker of a second terminal and an attached window's tab show it instead of the task's first line, and the child's reports start `[id · title]`. A task without one shows its first line, as before. The title is saved with the run, so it survives `/reload`.

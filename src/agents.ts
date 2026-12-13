@@ -26,6 +26,7 @@ import { HANDOFF_TIMEOUT, handoffText, withUndelivered, type HandoffEvidence } f
 import { DEFAULT_SETTINGS, type Settings } from './settings.ts';
 import { THINKING } from './profiles.ts';
 import { oneLine } from './inspector.ts';
+import unifiedExec from './unified-exec/index.ts';
 
 export interface LiveRun {
   session: AgentSession; info: RunInfo; updated: number; streaming?: AgentMessage;
@@ -145,6 +146,8 @@ export function refreshContextFiles(options: { contextFiles: Array<{ path: strin
 /** How far a run nests below a chat the user talks to. A connected window is such a chat, like the main one: its record says depth 1, its children are level 1 too. */
 const level = ({ depth, connected }: Pick<RunInfo, 'depth' | 'connected'>) => connected ? depth - 1 : depth;
 export class Children {
+  /** Per SDK session, not global: a sibling's background work cannot keep this child alive. */
+  private readonly execution = new WeakMap<AgentSession, { pending: number }>();
   private readonly running = new Map<string, LiveRun>();
   /** Windows in their own Pi that are connected now, by run ID: see connectWindow(). */
   private readonly windows = new Map<string, { send: (text: string) => boolean; receives: boolean }>();
@@ -341,6 +344,7 @@ export class Children {
   private async open(o: { id: string; directory: string; depth: number; parentId?: string; connected: boolean; model: Model<Api>;
     thinking?: ModelChoice['thinking']; sessionManager: SessionManager }) {
     const { id, directory, depth, parentId, connected } = o;
+    const execution = { pending: 0 };
     const { subagentLevels, maxAgents, memorySearch } = this.settings, delegates = level({ depth, connected }) < subagentLevels;
     // The user's settings list their installed packages; a copy in memory keeps the child from writing them back.
     const settingsManager = SettingsManager.inMemory({ ...SettingsManager.create(directory, getAgentDir()).getSettings(),
@@ -349,6 +353,17 @@ export class Children {
       noPromptTemplates: true,
       extensionsOverride: base => ({ ...base, extensions: base.extensions.filter(e => !isOptchat(e.resolvedPath)) }),
       extensionFactories: [...builtinExtensions(this.options.builtins?.() ?? []), pi => {
+        // Every child gets a fresh shell registry. Completion enters the owner's queue,
+        // rather than starting an SDK turn behind Children.execute's back.
+        unifiedExec(pi, {
+          pendingChanged: count => { execution.pending = count; this.running.get(id)?.wake?.(); },
+          completed: content => {
+            const live = this.running.get(id);
+            if (!live || this.closing || live.info.state === 'stopping') return;
+            live.pendingReports.push(content);
+            live.wake?.();
+          },
+        });
         const provider = this.registry.getRegisteredProviderConfig(o.model.provider);
         if (provider) pi.registerProvider(o.model.provider, provider);
         // Same multi-skill and mid-message `/skill:` expansion as the main session (for steered/resumed messages and connected windows).
@@ -392,6 +407,7 @@ export class Children {
     // Callers track the session only after this returns: clean up here if its extensions fail to start.
     try { await session.bindExtensions({}); }
     catch (error) { await this.shutdown(session); this.dispose(session); throw error; }
+    this.execution.set(session, execution);
     return session;
   }
   private delegationTools(parentId: string, cwd: string, levels: number, maxAgents: number) {
@@ -577,7 +593,7 @@ export class Children {
         }
         const last = session.messages.findLast(m => m.role === 'assistant');
         // An error ends the turn, not the run: children still at work report to it and it answers them, as the main agent does.
-        if (!paused && !session.isStreaming && last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') && !live.pendingReports.length && !this.directChildren(info.id).length) break;
+        if (!paused && !session.isStreaming && last?.role === 'assistant' && (last.stopReason === 'error' || last.stopReason === 'aborted') && !live.pendingReports.length && !this.directChildren(info.id).length && !this.execution.get(session)?.pending) break;
         if (live.pendingGuidance.length) {
           transition(info, 'running'); this.save(info);
           const guidance = live.pendingGuidance.shift()!;
@@ -591,7 +607,10 @@ export class Children {
         }
         if (session.isStreaming) { await session.waitForIdle(); continue; }
         const children = this.directChildren(info.id).flatMap(child => child.completion ? [child.completion] : []);
-        if (!children.length && !info.connected) break;
+        // An armed shell completion is work owned by this run, just like a child.
+        // Sleeping here consumes no model tokens. The shell queues its completion
+        // before releasing its pending count, so there is no idle/end race.
+        if (!children.length && !info.connected && !this.execution.get(session)?.pending) break;
         const wake = new Promise<void>(resolve => { live.wake = resolve; });
         transition(info, 'waiting'); this.save(info);
         await Promise.race([...children, wake]); live.wake = undefined;
