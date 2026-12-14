@@ -276,28 +276,32 @@ export class Memory {
   render({ meatyExchange = false, meatyBudget = MEATY_BUDGET }: { meatyExchange?: boolean; meatyBudget?: number } = {}) {
     const expanded = new Map<number, string>();
     if (meatyExchange) {
-      const eligible = new Set<number>();
-      // Walk visible leaves, not the whole history. A merged node or any other kind breaks the balloon; its hidden
-      // messages stay summarized. A balloon is eligible only once the following user entry is also a visible leaf.
-      let talks: number[] = [];
-      for (const part of this.view) {
-        if (part.l !== 0) { talks = []; continue; }
-        const message = this.root[part.i];
-        if (message.kind === 'talk') { talks.push(part.i); continue; }
-        if (message.kind === 'user' && talks.length) {
-          for (const i of talks) eligible.add(i);
-          eligible.add(part.i);
-        }
-        talks = [];
-      }
-      // Spend only the added UTF-8 bytes, newest entry first. A balloon establishes eligibility, but its entries
-      // are inflated individually: the budget may keep a recent user literal and leave its preceding talks summarized.
-      // Stop at the FIRST entry that would exceed the allowance; don't skip it to hunt for cheaper, older entries.
-      let added = 0;
+      // Walk backwards so a user leaf decides whether the preceding talks belong
+      // to a dialogue. Inspect only candidates, using the same log read as replay:
+      // a saved store may supply metadata without text, and summaries lose tags.
+      let inDialogue = false, added = 0;
       for (let at = this.view.length - 1; at >= 0; at--) {
         const part = this.view[at];
-        if (part.l !== 0 || !eligible.has(part.i)) continue;
-        const original = `${head(this.root[part.i])}: ${this.text(part.i)}`;
+        if (part.l !== 0) { inDialogue = false; continue; }
+        const message = this.root[part.i];
+        let text: string;
+        if (message.kind === 'user') {
+          inDialogue = false;
+          const previous = this.view[at - 1];
+          if (previous?.l !== 0 || this.root[previous.i].kind !== 'talk') continue;
+          text = this.text(part.i);
+          // Pi projects displayed extension messages as user input. A terminal
+          // wake closes no human exchange: keep it AND its talks summarized.
+          if (text.startsWith('[unified-exec-completed] [unified-exec] ')) continue;
+          inDialogue = true;
+        } else if (message.kind === 'talk' && inDialogue) {
+          text = this.text(part.i);
+        } else {
+          inDialogue = false;
+          continue;
+        }
+        // Spend extra UTF-8 bytes per message, stopping at the first overflow.
+        const original = `${head(message)}: ${text}`;
         const delta = bytes(original) - bytes(flat(this.line(part)));
         if (added + delta > meatyBudget) break;
         expanded.set(part.i, original);

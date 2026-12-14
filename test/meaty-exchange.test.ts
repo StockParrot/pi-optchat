@@ -173,3 +173,28 @@ test('a no-growth or shrinking replacement uses its actual signed delta, not the
   assert.ok(!on.includes(entries[0].text));
   assert.equal(bytes(on) - bytes(memory.render()), extra(memory, entries[1]));
 });
+
+test('single and batched terminal wakes break dialogue without spending budget or hiding older human exchanges', async () => {
+  const { memory, entries, savedView } = await fixture(['talk', 'user', 'talk', 'talk', 'user', 'user', 'talk', 'user']);
+  const tag = '[unified-exec-completed] [unified-exec] ';
+  entries[4].text = tag + '1 background session exited.\n' + 'x'.repeat(5000);
+  entries[7].text = tag + '2 background sessions exited.\n' + 'x'.repeat(5000);
+  const before = savedView(), plain = memory.render();
+  const budget = entries.slice(0, 2).reduce((sum, e) => sum + bytes(e.kind + ': ' + e.text) - bytes('summary 0:' + e.i), 0);
+  for (const meatyBudget of [budget, 100000]) {
+    const on = memory.render({ meatyExchange: true, meatyBudget });
+    for (const e of entries) assert.equal(on.includes('summary 0:' + e.i), e.i >= 2);
+    assert.equal(bytes(on) - bytes(plain), budget);
+  }
+  assert.equal(memory.render(), plain);
+  assert.equal(savedView(), before);
+  assert.equal(memory.text(4), entries[4].text);
+});
+
+test('human discussion of a terminal notification remains eligible', async () => {
+  const { memory, entries } = await fixture(['talk', 'user']);
+  for (const text of ['[unified-exec-completed] what is this?', 'Explain [unified-exec-completed] [unified-exec] 1 background session exited.']) {
+    entries[1].text = text;
+    assert.ok(memory.render({ meatyExchange: true }).includes('user: ' + text));
+  }
+});
