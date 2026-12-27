@@ -10,10 +10,12 @@ export interface PreparedBacktrack { token: string; snapshot: { input: string; c
 const configs = new WeakMap<ProfileConfig, Promise<void>>();
 /** Settings is an explicit responsiveness exception to upstream parity. Merge
  * each patch on the worker at execution time, retaining earlier successful saves. */
-export function applyConfigAsync(dir: string, config: ProfileConfig, patch: Partial<ProfileConfig>) {
+export function applyConfigAsync(dir: string, config: ProfileConfig, patch: ConfigPatch | Partial<ProfileConfig>) {
   const captured = structuredClone(patch);
   const saved = (configs.get(config) ?? Promise.resolve()).catch(() => {}).then(async () => {
     const next = await persistence<ProfileConfig>('profiles', 'saveConfigPatch', dir, config, captured);
+    if (captured.computer === null) delete config.computer;
+    if (captured.computerPermissionMode === null) delete config.computerPermissionMode;
     Object.assign(config, next);
   });
   configs.set(config, saved);

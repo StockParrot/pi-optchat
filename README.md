@@ -10,7 +10,7 @@ A Pi extension that gives you one endless chat per profile, remembered through a
 - **Profiles**: separate memories and instructions, such as `work` and `personal`.
 - **Subagents**: delegate tasks to background agents, watch them live, and send them guidance.
 - **Import**: bring in history from Claude Code (conversations and memories), Codex, Pi and [OMP](https://github.com/can1357/oh-my-pi), or ChatGPT.
-- **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent.
+- **Connected windows**: a second Pi window on the same profile becomes a subagent you talk to directly, or opens an existing background subagent. Ask a connected window to wrap up and hand back to Main. In the OptChat app you can also ask for a separate conversation to open in the background.
 
 It runs inside ordinary Pi, with no fork or separate launcher.
 
@@ -134,19 +134,21 @@ Compression and subagents make extra model requests with your provider credentia
 
 ## Settings
 
-`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Previous exchange, Meaty exchange, Summary size tolerance and Turn refresh threshold.
+`/optchat settings` opens this profile's settings. Each row shows its value and default, the selected row says what it does and when a change applies, and a change is saved right away to the profile's `config.json`. Defaults follow Victor's recipe, except Subagent levels, Previous exchange, Meaty exchange, Computer use, Summary size tolerance and Turn refresh threshold.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
 | Compactor model | Sonnet 5.5, medium | Same as `/optchat model`. Applies to the next summary. |
 | Subagent model | Opus 5.5, high | Same as `/optchat agents model`. Applies to new subagents. |
-| Subagent levels | 1 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
+| Subagent levels | 3 | 1: only the main agent and connected windows start subagents. 2 or more: subagents may start their own, that many levels deep. Applies to subagents started or resumed after the change. |
 | Max active agents | 8 | Subagents running at once in the profile, all levels together, so it also caps how deep a chain can go. |
 | Group subagent reports | off | Off: each subagent reports as soon as it finishes (the recipe). On: the subagents started by one spawn report together, in one message once the last of them finishes. Applies to the next spawn. |
 | Previous exchange | on | Replays your last request and answer in full with the next turn. Off is the recipe. |
 | Previous exchange limit | 16 KB | A larger last exchange is left out. |
 | Meaty exchange | on | After normal budgeting, visible individual `talk` entries immediately followed by a visible individual `user` entry are eligible for replay from the original log (all consecutive talks in the block). Merged nodes and other kinds stay summarized. Meaty budget limits the expansion, without compensating merges. Independent of Previous exchange; applies to the next turn/refresh and new subagents or connected windows. |
 | Meaty budget | 100,000 bytes | Maximum extra UTF-8 bytes for Meaty exchange: original minus summary, per eligible message, newest first. Stop at the first overflow, even if older messages would fit. The cutoff may split a talk/user block. 0 permits no extra growth. Applies to the next turn/refresh and new subagents or connected windows. |
+| Computer use | off in standalone Pi | Gives Main, connected windows and delegating subagents the `computer` tool when a local or remote desktop is ready. |
+| Allow on this computer | on | Turn off to allow only enabled remote desktops when Computer use is on. |
 | Memory search | off | Gives the agent, and subagents started or resumed after the change, a `search` tool over your original messages. Off is the recipe: zoom and date only. Applies from the next turn. |
 | Summary size tolerance | 640 bytes | The compactor is always asked for 512-byte lines; a longer line up to this size is kept instead of retried. 512 is the recipe's strict rule. |
 | Turn refresh threshold | 30% | Once the current turn's verbatim messages pass this share of the model's context window, they move into memory and the turn goes on with a fresh window (see [Good to know](#good-to-know)). Type 30, 30% or 0.3. 0% is off, as in the recipe. Applies from the next call. |
@@ -154,7 +156,7 @@ Compression and subagents make extra model requests with your provider credentia
 
 Numbers must be whole numbers of at least 1 (512 for the summary size tolerance, at most 64 for Summaries at once), except Meaty budget, which also accepts 0; Turn refresh threshold is a percentage from 0% to 90%. Missing keys in an older `config.json` take their defaults and are saved explicitly when its owner opens the profile under lock. Existing choices are preserved; read-only config access does not write.
 
-**Upgrading from 0.6.x:** subagent levels used to be fixed at 3 and now default to 1, so subagents no longer start their own subagents until you set Subagent levels to 2 or 3.
+**Upgrading:** existing profiles keep their saved **Subagent levels**. If yours is set to 1, change it to 3 in `/optchat settings` to let subagents delegate further.
 
 ![Settings page](docs/screenshots/settings.png)
 
@@ -162,15 +164,26 @@ Numbers must be whole numbers of at least 1 (512 for the summary size tolerance,
 
 Ask in plain words, for example: "Spawn an agent to investigate this repository and report back."
 
-- **What they get**: the profile's memory view (frozen at launch) and instructions, read-only `zoom`/`date`, normal coding tools, your installed extensions, and your MCP servers.
+- **What they get**: the profile's memory view (refreshed after more than an hour without a reply) and instructions, read-only `zoom`/`date`, normal coding tools, your installed extensions, and your MCP servers.
 - **Reports**: each child reports when it finishes, as one message starting `[id]`, shown in a dark grey `↳ subagent <id>` box. Turn on **Group subagent reports** to get one message per spawn instead.
 - **Model**: children run the profile's subagent model. Ask for another in your request ("review it with anthropic/claude-haiku-5-5 at low") and the agent sets that task's `model` and `thinking`.
 - **Talking**: the parent sends guidance with `tell`; the child messages its parent mid-run with `tell_parent`. `tell` to a finished child resumes it with its saved transcript.
-- **Limits**: by default only the main agent and connected windows start subagents. **Subagent levels** lets them delegate further, and **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
-- **Stopping**: stopping an agent stops its whole subtree. Agents run inside the Pi process, so closing Pi stops them.
+- **Hand off work**: ask a new subagent to take over existing ones, for example “Once both reviews finish, fix the issues and run the tests.” The new parent receives their reports and sends you its result. This needs at least two **Subagent levels**.
+- **Limits**: subagents can nest three levels deep by default. Set **Subagent levels** to 1 to disable nesting. **Max active agents** (8) caps how many run at once; going over returns an error, there is no queue.
+- **Stopping**: stopping an agent stops its whole subtree. Closing Pi stops local agents. Remote agents keep working and report back when you reconnect, except for desktop tasks.
 - **Restarts**: agents cut off by a close, crash or `/reload` resume when the profile next opens in interactive Pi, and the main agent is told which. Ones you stopped or paused stay stopped.
 
 More (MCP inheritance, per-task models, report formats, the "agents at work" status line, resume rules): [docs/subagents.md](docs/subagents.md).
+
+### Computer use
+
+Computer use is **off by default in standalone Pi**. A host can set `OPTCHAT_COMPUTER_USE_DEFAULT=1` (or `true`) in both Pi and the process reading `pi-optchat/files`. This only supplies the default when the profile has no saved `computerUse` choice; an explicit on or off always wins. Enable it in `/optchat settings` (`computerUse: true`) and leave Pi’s built-in MCP extension enabled. Install the standalone [Cua Driver](https://github.com/trycua/cua) (tested with 0.82.1). On macOS, `cua-driver permissions status` checks Accessibility and Screen Recording; use `cua-driver permissions grant` to set them up. OptChat prefers CuaDriver.app in `/Applications` or `~/Applications`, then `~/.local/bin` and `PATH`. It checks readiness in the background at startup, then on subsequent turns (after 30 seconds if unavailable, one minute if ready). A turn starting during the initial check waits up to two seconds from the start of the check. Slower checks and later rechecks run in the background; the tool appears on the next turn after success. OptChat opts out of Cua Driver telemetry for its readiness checks and MCP processes without changing your global preferences. No edits to `mcp.json` are needed. The `optchat_cua` server name is reserved for these tasks.
+
+Main, connected windows and subagents below the delegation depth limit can delegate work in **your real apps**. Screenshots and accessibility data can reach the computer agent’s model and its saved transcript. Each `computer` call takes one task with the same fields as a `spawn` task, including optional `cwd` (defaults to the current directory; `~` works). It gets the usual subagent file and shell tools, skills, extensions and `AGENTS.md`, plus Cua’s `apps`, `computer` and `browser` (including signed-in Chrome when the driver policy and browser allow it). It cannot delegate. Actions run sequentially. Cua screenshots keep their native size so pixels match click coordinates; very large images may exceed your provider’s limits. Other tool images still use the normal resizing limits. Only one computer task can hold the desktop per OS user, even across profiles. Interrupt pauses it; Stop releases the desktop. `tell` resumes the same kind of agent. Desktop tasks never resume automatically after a restart.
+
+With a [machine bridge](docs/remote-agents.md), Main and connected Home windows can call `computer({ task: "Check the new layout", machine: "lab" })` to use the desktop on `lab`, with its own driver, working directory and permissions. Turn off **Allow on this computer** (`computerLocal: false`) to disable Home’s desktop while keeping enabled remote desktops available. Omitting `machine` always means the caller’s machine, even if only remote desktops are ready. **Remote desktop tasks stop if the worker loses its connection to Home.** They are never restarted automatically.
+
+Turning **Computer use** off in `/optchat settings` (`computerUse: false`) prevents launches and resumes and stops remote desktop tasks. Neither toggle stops an already running local task; use **Stop** to end it. In the profile's `config.json`, optional `computer` uses the same `{ provider, model, thinking }` shape as `subagent` and defaults to that choice. On Windows/Linux, OptChat inherits the driver’s environment and defaults unless you explicitly set `computerPermissionMode` (`standard`, `bounded` or `unrestricted`). OptChat passes an explicit preference as `CUA_DRIVER_PERMISSION_MODE` to the MCP process. Selecting `unrestricted` also sets `CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS=1`, bypassing Cua approvals on those machines. Driver requirements still apply (e.g. a reviewed manifest for bounded mode). On macOS the shared CuaDriver.app daemon fixes its policy at startup: the profile cannot change it. OptChat closes its own MCP connection, never the shared daemon.
 
 ## Agents, usage and activity inspector
 
@@ -230,6 +243,7 @@ Each profile is locked to one Pi process. Open the same profile in a second term
 - Your first message starts a subagent in the second window's working directory; later messages continue it. The window looks like a normal Pi chat: messages you send while it works queue under the spinner, Esc interrupts, Alt+Up takes the last queued one back.
 - The subagent runs inside the original process, which stays the only writer of memory.
 - `/tell-main <message>` messages the main agent. `/complete` ends the conversation and the window's agent writes a handoff for the main agent (the compactor if it can't); closing the window also produces one, marked **interrupted**.
+- RPC hosts that manage their own window lifecycle can pass `--optchat-persist-window` alongside `--session <file>` so closing the process suspends the conversation (and queues incoming subagent reports) instead of handing off; reopening the same `--session` reclaims the window, and `/complete` or `endWindow(directory, id)` from `pi-optchat/files` ends it.
 - Text only. The connection is a local socket restricted to your OS user (on Windows a named pipe, without that restriction; see [Windows](#windows)); no daemon or server.
 
 To open an existing background agent instead, pick it from the menu, or pass its ID:
@@ -305,12 +319,13 @@ OptChat keeps the recipe's numbers: 512-byte lines, binary merges, the 128,000 �
 | Tool-result summaries | Result only | Also sees the raw tool call | Recall 3.88 → 4.22 (#153) |
 | Cache marks | View in 4-line blocks, one mark on the last whole block | Two more marks, 20 and 40 blocks before it | With one mark, a turn that added over 80 lines made the next turn rewrite the whole view; now up to 240 lines still read from cache |
 | Previous exchange | Memory view only | Last request and answer in full (up to 16 KB) | "Why is that?" refers to what you actually read |
-| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 1) | |
+| Subagents | Reports start `[Name]` | Built in with Pi's SDK, not a separate package; reports start `[id]`; Subagent levels setting (default 3) | |
 | Memory search | Not there | Opt-in `search` over original messages | Exact names, numbers and errors the view doesn't show |
 | Large messages | Returned whole, middle cut by the 30,000-character cap | `zoom(id, 1)` pages at 25,000 characters | Nothing cut out |
 | Long turns | No limit; a long turn can run out of window | Turn refresh at 30% of the window | Turns kept going past ~100K tokens (#146) |
 | Profiles, inspector, usage, import, connected windows | Not there | Added | |
-| Computer use, always-on hosting | In the recipe | Not done | |
+| Computer use | In the recipe | Opt-in | Per-machine Cua Driver agent |
+| Always-on hosting | In the recipe | Not done | |
 
 ## Persistent shell execution (StockParrot fork)
 
@@ -352,6 +367,7 @@ Restart Pi after source changes. Use `OPTCHAT_HOME` to test against a throwaway 
 ```sh
 npm run check      # type check
 npm test           # offline tests, no paid model calls
+npm run test:fuzz  # longer offline restart/link/replica tests; replay with SEED=<printed number> npm run test:fuzz
 npm run test:live  # paid Anthropic calls on synthetic data in a disposable profile
 ```
 

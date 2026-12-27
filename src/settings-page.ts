@@ -21,7 +21,7 @@ const show = (key: SettingKey, value: number | boolean) => {
 };
 
 interface Options {
-  profile: string; config: ProfileConfig;
+  profile: string; config: ProfileConfig; refreshComputer?: () => void;
   /** Each model with the thinking levels Pi can send it (Sonnet 5.5 has no "off"). */
   models: { name: string; thinking: readonly ThinkingLevel[] }[];
   /** The profile's directory, where a change is saved. */
@@ -121,7 +121,10 @@ function saves(o: Options) {
   return {
     add(patch: Partial<ProfileConfig>, done: (problem?: string) => void) {
       o.onSaving?.();
-      const task = applyConfigAsync(o.dir, o.config, patch).then(() => done(), error => {
+      const task = applyConfigAsync(o.dir, o.config, patch).then(() => {
+        if ('computerUse' in patch || 'computerLocal' in patch) o.refreshComputer?.();
+        done();
+      }, error => {
         const problem = `Could not save: ${error instanceof Error ? error.message : String(error)}`;
         failures.push(problem); done(problem);
       });
@@ -209,7 +212,7 @@ export function settingsPage(theme: Theme, o: Options, close: () => void, redraw
     if (problem) { list.updateValue(key, value(key, config[key])); notice.setText(theme.fg('error', problem)); }
   }, close);
   const page = frame(theme, 'OptChat settings', o.profile, [
-    new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Previous exchange, Meaty exchange, Summary size tolerance and Turn refresh threshold'), 1, 0),
+    new Text(theme.fg('dim', 'Saved as you change them · Victor\'s recipe by default, except Subagent levels, Previous exchange, Meaty exchange, Computer use, Summary size tolerance and Turn refresh threshold'), 1, 0),
     new Spacer(1), list, notice]);
   return Object.assign(page, { saved: () => writes.settled(), handleInput: (data: string) => { list.handleInput(data); redraw(); } });
 }

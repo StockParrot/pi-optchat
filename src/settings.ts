@@ -3,7 +3,7 @@ import { MEATY_BUDGET, NODE } from './core/memory.ts';
 
 /** Per-profile choices where OptChat departs from Victor's recipe. Each default is the recipe's behaviour unless noted. */
 export const SETTINGS = {
-  subagentLevels: { kind: 'number', label: 'Subagent levels', default: 1, min: 1, unit: '',
+  subagentLevels: { kind: 'number', label: 'Subagent levels', default: 3, min: 1, unit: '',
     description: 'How deep subagents can nest. 1: only the main chat and connected windows start them.',
     applies: 'Applies to new or resumed subagents.' },
   maxAgents: { kind: 'number', label: 'Max active agents', default: 8, min: 1, unit: '',
@@ -36,6 +36,13 @@ export const SETTINGS = {
   meatyBudget: { kind: 'number', label: 'Meaty budget', default: MEATY_BUDGET, min: 0, unit: 'bytes',
     description: 'Extra UTF-8 bytes allowed for Meaty exchange, original minus summary. Expand eligible messages newest first; stop at the first that would exceed this budget. 0 allows no extra growth. Does not change the normal view budget.',
     applies: 'Applies when the next turn or turn refresh builds its view, and to new subagents or connected windows.' },
+  computerUse: { kind: 'toggle', label: 'Computer use',
+    get default() { const value = process.env.OPTCHAT_COMPUTER_USE_DEFAULT; return value === '1' || value === 'true'; },
+    description: 'Let Main, windows and delegating subagents start desktop tasks when Cua Driver is ready.',
+    applies: 'Applies from the next turn and to new or resumed computer tasks.' },
+  computerLocal: { kind: 'toggle', label: 'Allow on this computer', default: true,
+    description: 'When Computer use is on, allow access to this desktop. Turn this off to use only enabled remote desktops.',
+    applies: 'Applies from the next turn and to new or resumed local computer tasks.' },
 } as const;
 
 export type SettingKey = keyof typeof SETTINGS;
@@ -69,4 +76,7 @@ export function readSettings(value: Record<string, unknown>): Settings {
     return [key, raw];
   })) as Settings;
 }
-export const DEFAULT_SETTINGS = readSettings({});
+export const DEFAULT_SETTINGS = {
+  ...readSettings({}),
+  get computerUse() { return SETTINGS.computerUse.default; },
+};
