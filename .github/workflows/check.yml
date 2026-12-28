@@ -5,19 +5,77 @@ on:
 permissions:
   contents: read
 jobs:
-  test:
+  pinned-pi:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: 22
+          path: optchat
+          persist-credentials: false
+      - id: pin
+        name: Read the distribution's Pi commit
+        run: |
+          sha=$(cat optchat/local-install/pi.commit)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          repository: StockParrot/pi
+          ref: ${{ steps.pin.outputs.sha }}
+          path: pi
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.23.5
           cache: npm
-      - run: npm ci --ignore-scripts
+          cache-dependency-path: pi/package-lock.json
+      - working-directory: pi
+        run: |
+          npm ci --ignore-scripts
+          npm run hydrate:model-data
+      - working-directory: optchat
+        run: node .github/build-pinned-pi.mjs
+      # Only portable tarballs and the generated manifest cross OS boundaries.
+      # Each runner installs its own native tooling (tsx, TypeScript, etc.).
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinned-pi
+          path: |
+            optchat/package.json
+            optchat/pi-artifacts/
+          if-no-files-found: error
+          retention-days: 3
+  test:
+    needs: pinned-pi
+    name: ${{ matrix.job }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { job: test, os: ubuntu-latest }
+          - { job: windows, os: windows-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.23.5
+          cache: npm
+      - uses: actions/download-artifact@v5
+        with:
+          name: pinned-pi
+      - run: npm install --ignore-scripts
+      - run: node .github/check-pinned-pi.mjs
       - run: npm run check
+      # Local POSIX fixtures create temporary subdirectories under /tmp.
+      - if: runner.os == 'Windows'
+        run: New-Item -ItemType Directory -Force -Path '\tmp'
       - run: npm test
       # A Cloudflare Workers app with stricter settings than ours typechecks the packed package, as installed from npm.
       - name: Strict Workers app typechecks the package
+        if: runner.os == 'Linux'
         run: |
           npm pack --pack-destination "$RUNNER_TEMP"
           mkdir -p test/consumer-workers/node_modules/pi-optchat
@@ -25,18 +83,8 @@ jobs:
           npx tsc -p test/consumer-workers
           cd test/consumer-workers && node --input-type=module -e "await import('pi-optchat/core'); await import('pi-optchat/durable')"
       - name: Import the packed files API without Pi installed
+        if: runner.os == 'Linux'
         run: |
           cd "$RUNNER_TEMP"
           tar -xzf pi-optchat-*.tgz
           node --input-type=module -e "await import('./package/dist/files.js')"
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci --ignore-scripts
-      - run: npm run check
-      - run: npm test
