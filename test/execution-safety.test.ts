@@ -1,7 +1,7 @@
 // Local policy beyond the upstream suite: archive safety, ownership, reset and no native PTY loading.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { OutputArchives } from '../src/unified-exec/output-archive.ts';
@@ -16,8 +16,12 @@ test('archives are private, bounded, explicitly partial and pruned only after th
   const a = archives.create(message => failures.push(message));
   a.write(Buffer.alloc(10000, 65));
   await a.close();
-  assert.equal(statSync(a.path).mode & 0o777, 0o600);
-  assert.equal(statSync(dirname(a.path)).mode & 0o777, 0o700);
+  // Windows inherits ACLs from the temporary directory; stat.mode cannot describe those ACLs.
+  assert.equal(dirname(dirname(a.path)), tmpdir());
+  if (process.platform !== 'win32') {
+    assert.equal(statSync(a.path).mode & 0o777, 0o600);
+    assert.equal(statSync(dirname(a.path)).mode & 0o777, 0o700);
+  }
   assert.ok(statSync(a.path).size <= 2048);
   assert.match(readFileSync(a.path, 'utf8'), /archive incomplete/);
   assert.equal(failures.length, 1);
@@ -85,20 +89,23 @@ test('portable PTY request fails clearly, and one instance cannot use another in
 test('relative workdir resolves against the agent project, not the Pi host process directory', async () => {
   const root = mkdtempSync(join(tmpdir(), 'exec-cwd-'));
   mkdirSync(join(root, 'sub'));
+  // Read a relative file to verify the child's actual cwd, independent of Git Bash's /tmp mapping.
+  writeFileSync(join(root, 'sub', 'cwd-marker'), 'in project subdir');
   const h = makeHarness({}, root);
-  const result = await h.call('exec_command', { cmd: 'pwd', workdir: 'sub', yield_time_ms: 1000 });
+  const result = await h.call('exec_command', { cmd: 'node -p "require(\'fs\').readFileSync(\'cwd-marker\', \'utf8\')"', workdir: 'sub', yield_time_ms: 1000 });
   assert.equal(result.details.cwd, join(root, 'sub'));
-  assert.equal(result.details.output.trim(), join(root, 'sub'));
+  assert.equal(result.details.output.trim(), 'in project subdir');
 });
 
-test('explicit kill escalates for SIGTERM-resistant jobs and suppresses wake', async () => {
+test('explicit kill force-stops resistant jobs and suppresses wake', async () => {
   const completions: string[] = [];
   const h = makeHarness({ completed: content => completions.push(content) });
   const started = await h.call('exec_command', { cmd: "trap '' TERM; echo READY; while :; do sleep 1; done", yield_time_ms: 250, on_exit: 'wake' });
   assert.match(started.details.output, /READY/);
   const killed = await h.call('kill_session', { session_id: started.details.session_id });
   assert.equal(killed.details.killed, true);
-  assert.equal(killed.details.escalated, true);
+  // Windows starts with taskkill /T /F; only POSIX needs a second signal.
+  assert.equal(killed.details.escalated, process.platform !== 'win32');
   assert.deepEqual(completions, []);
 });
 

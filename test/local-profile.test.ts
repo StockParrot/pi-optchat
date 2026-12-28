@@ -9,7 +9,7 @@ import { createProfile, defaults, listProfiles, loadConfig, lockProfile, profile
 import { removeDir } from './support.ts';
 
 function fixture() {
-  const root = fs.mkdtempSync('/tmp/oc-local-'), home = join(root, 'home');
+  const root = fs.realpathSync(fs.mkdtempSync('/tmp/oc-local-')), home = join(root, 'home');
   const project = (name: string) => { const dir = join(root, name); fs.mkdirSync(dir, { recursive: true }); return dir; };
   const config = initializeLocalConfig(home);
   return { root, home, project, config, cleanup: () => { mock.restoreAll(); syncBuiltinESMExports(); removeDir(root); } };
@@ -26,7 +26,7 @@ test('project data and identity stay local, global profiles remain global, and r
     assert.match(config.profileName!, /^[A-Za-z]+ [A-Za-z]+$/);
     assert.match(config.profileUUID!, /^[a-f0-9-]{36}$/);
     assert.match(config.profileColor!, /^#[A-F0-9]{6}$/);
-    assert.ok(text.startsWith(`# ${config.profileName}\n`));
+    assert.equal(text.split(/\r?\n/, 1)[0], `# ${config.profileName}`);
     assert.ok(!text.includes('{{') && !text.includes('(if man)') && !text.includes('(if woman)'));
     assert.deepEqual(listProfiles(f.home), ['exec', 'ranger']);
     assert.equal(config.meatyBudget, 100000);
