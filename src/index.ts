@@ -105,6 +105,10 @@ export default function optchat(pi: ExtensionAPI) {
   let keep = 0;
   let view: string | undefined;
   let runStarted = false;
+  // One ordinary interactive prompt can overlap its first inference with disk
+  // work. No second speculative turn, and never let the writer pass the cut.
+  let fastInput = false, fastRun = false;
+  const deferredClaims = new Map<AgentMessage, () => Promise<string | undefined>>();
   /** The run was started by a custom message (`sendMessage` with `triggerTurn` while idle): its first message is that input, shown or hidden. */
   let wake = false;
   let fault: string | undefined;
@@ -225,6 +229,12 @@ export default function optchat(pi: ExtensionAPI) {
       if (active !== a) return;
       while (logged < run.length) {
         const message = run[logged];
+        const claim = deferredClaims.get(message);
+        if (claim) {
+          const id = await claim();
+          if (id) receipts.set(message, id);
+          deferredClaims.delete(message);
+        }
         const receipt = receipts.get(message);
         logMessage(active.memory, message, receipt); logged++;
         await active.memory.flushWrites();
@@ -294,7 +304,7 @@ export default function optchat(pi: ExtensionAPI) {
       await endLimits(old.dir);
       try { await old.usage.flush(); } catch (error) { console.error('Could not save usage:', error); }
       await old.unlock();
-      run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
+      run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = fastRun = fastInput = false; deferredClaims.clear(); receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
     }
@@ -588,6 +598,7 @@ export default function optchat(pi: ExtensionAPI) {
     }
     if (importing || pendingImport(active.dir)) { ctx.ui.notify('This profile has an import in progress. Use /optchat import to resume or discard it, or switch profiles.', 'info'); return { action: 'handled' }; }
     if (event.source === 'extension') return { action: 'continue' };
+    if (fault) { ctx.ui.notify(fault, 'error'); return { action: 'handled' }; }
     {
       try {
         // Capture before journaling this arrival. Otherwise recovery would put
@@ -596,13 +607,26 @@ export default function optchat(pi: ExtensionAPI) {
         await flushConfig(active.config);
         await flush();
         const a = active;
-        await a.snapshots.capture(async () => {
-          ctx.ui.setStatus('optchat.snapshot', 'Saving backtrack…');
+        if (stopping || fault) return { action: 'handled' };
+        const fast = ctx.mode === 'tui' && !working && !runStarted && !fastInput && !event.images?.length
+          && event.streamingBehavior === undefined && process.env.OPTCHAT_INPUT_MODE !== 'hybrid';
+        const save = a.snapshots.capture(async () => {
+          ctx.ui.setStatus('optchat.snapshot', fast ? 'Input not yet saved · saving backtrack…' : 'Saving backtrack…');
           try {
             await snapshotBacktrack(a.dir, event.text, a.children.active || a.children.remoteActive);
             await a.inbox.recordAsync(event.text, event.streamingBehavior !== undefined);
-          } finally { ctx.ui.setStatus('optchat.snapshot', undefined); }
+          } finally { if (!stopping && active === a) ctx.ui.setStatus('optchat.snapshot', undefined); }
         });
+        if (fast) {
+          fastInput = true;
+          // A sent request cannot be unsent. Surface the failure, block further
+          // requests and never silently rewind to a previous input instead.
+          void save.catch(error => {
+            if (active !== a) return;
+            fault = 'Input may already have been sent. Backtrack or journal failed: ' + errorText(error);
+            if (!stopping) { ctx.ui.notify(fault, 'error'); ctx.abort(); }
+          });
+        } else await save;
         if (stopping || active !== a) return { action: 'handled' };
       }
       catch (error) { ctx.ui.notify(`Could not save input: ${errorText(error)}`, 'error'); return { action: 'handled' }; }
@@ -619,7 +643,10 @@ export default function optchat(pi: ExtensionAPI) {
     if (!active) return; // Plain Pi run: leave Pi's own prompt untouched.
     const a = active;
     await flushConfig(a.config);
-    await flush(); run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
+    fastRun = fastInput && event.messageType !== 'custom' && logged === run.length;
+    fastInput = false;
+    if (!fastRun) await flush();
+    run = []; logged = 0; keep = 0; view = undefined; runStarted = true; wake = event.messageType === 'custom';
     previous = a.config.previousExchange ? previousExchange(ctx.sessionManager.getBranch(), a.config.previousExchangeKB * 1000) : [];
     pi.appendEntry(RUN_BOUNDARY, { state: 'start' });
     // Pi's own prompt sections (AGENTS.md files, skills, cwd) stay; the profile's instructions go last.
@@ -632,7 +659,8 @@ export default function optchat(pi: ExtensionAPI) {
   pi.on('message_end', async (event, ctx) => {
     if (!active || !runStarted) return;
     const a = active;
-    await a.snapshots.wait();
+    const speculative = fastRun && view === undefined && (event.message.role === 'system' || event.message.role === 'user');
+    if (!speculative) await a.snapshots.wait();
     if (active !== a) return;
     const bounded = boundedMessage(event.message);
     // Pi puts the message that starts a run first, before any context it or other extensions inject.
@@ -661,10 +689,15 @@ export default function optchat(pi: ExtensionAPI) {
         } else {
           // The inbox journaled the typed input: match without image references or Pi's image notes.
           const typed = typedText(message.content), skills = parseSkillBlocks(typed.bare);
-          let receipt = active.inbox.claim(typed.text) ?? active.inbox.claim(typed.bare)
-            ?? (skills ? active.inbox.claimSkillBlocks(skills.names, skills.body) : undefined);
-          if (!receipt) await a.snapshots.mutate(async () => { await a.inbox.recordAsync(text); receipt = a.inbox.claim(text); });
-          if (receipt) receipts.set(message, receipt);
+          const claim = async () => {
+            let receipt = a.inbox.claim(typed.text) ?? a.inbox.claim(typed.bare)
+              ?? (skills ? a.inbox.claimSkillBlocks(skills.names, skills.body) : undefined);
+            if (!receipt) await a.snapshots.mutate(async () => { await a.inbox.recordAsync(text); receipt = a.inbox.claim(text); });
+            return receipt;
+          };
+          // Claim only after the journal exists, including for expanded skills.
+          if (speculative) deferredClaims.set(message, claim);
+          else { const receipt = await claim(); if (receipt) receipts.set(message, receipt); }
         }
       } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
     }
@@ -693,7 +726,16 @@ export default function optchat(pi: ExtensionAPI) {
         const unsubscribe = a.memory.onChange(show);
         try { await a.memory.settle(ctx.signal); } finally { unsubscribe(); ctx.ui.setWorkingMessage(); }
         view = a.memory.render({ meatyExchange: a.config.meatyExchange, meatyBudget: a.config.meatyBudget }); // Capture old history before logging the new input.
-        await flush();
+        // The model reads the frozen old view plus run[], not the disk log.
+        // Later message_end and agent_settled still join the serial flush queue.
+        if (fastRun) {
+          fastRun = false;
+          void flush().catch(error => {
+            if (active !== a) return;
+            fault = 'Could not persist sent input: ' + errorText(error);
+            if (!stopping) { ctx.ui.notify(fault, 'error'); ctx.abort(); }
+          });
+        } else await flush();
       }
       // A turn past its budget moves its steps into the view, keeping the task and the last tool call whole (#146).
       const refresh = refreshPoint(run, keep, refreshBudget(ctx.model?.contextWindow, refreshFraction(a.config.refreshAt)));
@@ -993,6 +1035,8 @@ export default function optchat(pi: ExtensionAPI) {
           throw new Error('Stop the main run, finish or stop subagents, and close imports/inspectors before /backtrack.');
         const argument = args.trim();
         if (argument && !/^[123]$/.test(argument)) throw new Error('Use /backtrack [1|2|3].');
+        await a.snapshots.wait();
+        if (fault) throw new Error(fault);
         const plan = await prepareBacktrack(a.dir, argument ? Number(argument) : 1);
         replacing = true;
         await stop(() => restoreBacktrack(a.dir, plan));

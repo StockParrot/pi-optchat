@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { createAssistantMessageEventStream, type AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, createAgentSessionRuntime, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type AgentSessionRuntime, type CreateAgentSessionRuntimeFactory } from '@earendil-works/pi-coding-agent';
+import { SnapshotGuard } from '../src/snapshot-guard.ts';
+import { Inbox } from '../src/inbox.ts';
 import optchat from '../src/index.ts';
 import { createProfile, loadConfig, memoryDirectory, profilePath, saveConfig } from '../src/profiles.ts';
 import { readMemory } from '../src/memory.ts';
@@ -14,7 +16,10 @@ import { emptyUsage } from '../src/usage.ts';
 import { removeDir } from './support.ts';
 import { ensureLocalProfile } from '../src/local-profile.ts';
 
-for (const local of [false, true]) test(`/backtrack restores the full ${local ? 'local' : 'global'} main profile and replaces Pi context without asking the model`, async () => {
+for (const local of [false, true]) test(`/backtrack restores the full ${local ? 'local' : 'global'} main profile and replaces Pi context without asking the model`, async t => {
+  const oldMode = process.env.OPTCHAT_INPUT_MODE;
+  process.env.OPTCHAT_INPUT_MODE = 'aggressive';
+  t.after(() => { if (oldMode === undefined) delete process.env.OPTCHAT_INPUT_MODE; else process.env.OPTCHAT_INPUT_MODE = oldMode; });
   const root = mkdtempSync('/tmp/oc-bti-'), oldHome = process.env.OPTCHAT_HOME;
   process.env.OPTCHAT_HOME = join(root, 'home');
   let host: AgentSessionRuntime | undefined;
@@ -26,10 +31,12 @@ for (const local of [false, true]) test(`/backtrack restores the full ${local ? 
     const runtime = await ModelRuntime.create({ authPath: join(root, 'auth.json'), modelsPath: null, modelsStorePath: join(root, 'models.json'), refreshOnCreate: false });
     const sent: string[] = [], errors: string[] = [], notes: string[] = [];
     let editor = '', cancelNext = false;
+    let onRequest: (() => void) | undefined;
     runtime.registerProvider('fixture', {
       baseUrl: 'https://invalid.local', apiKey: 'synthetic', api: 'openai-completions',
       models: [{ id: 'fixture', name: 'Fixture', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 100000, maxTokens: 1000 }],
       streamSimple(model, context) {
+        onRequest?.();
         sent.push(JSON.stringify(context.messages));
         const last = context.messages.at(-1), text = textContent(last && 'content' in last ? last.content : '');
         const message: AssistantMessage = { role: 'assistant', content: [{ type: 'text', text: `ANSWER:${text}` }], api: model.api,
@@ -60,7 +67,21 @@ for (const local of [false, true]) test(`/backtrack restores the full ${local ? 
     current.setRebindSession(bind); await bind(current.session);
     const ask = (text: string) => current.session.prompt(text);
     const stack = () => JSON.parse(readFileSync(join(profile, '.backtrack/index.json'), 'utf8')) as string[];
-    await ask('KEEP_THIS'); await ask('DELETE_THIS');
+    // Stop the checkpoint inside the real guard. The first provider request
+    // must start anyway, but the input must not contaminate its own snapshot.
+    const capture = SnapshotGuard.prototype.capture;
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const mock = t.mock.method(SnapshotGuard.prototype, 'capture', function<T>(this: SnapshotGuard, work: () => Promise<T>) {
+      return capture.call(this, async () => { await held; return work(); });
+    });
+    let started = false, timedOut = false;
+    onRequest = () => { started = true; release(); };
+    const timeout = setTimeout(() => { timedOut = true; release(); }, 4000);
+    try { await ask('KEEP_THIS'); } finally { clearTimeout(timeout); release(); mock.mock.restore(); onRequest = undefined; }
+    assert.ok(started && sent.length && !timedOut, 'first inference must not wait for the disk');
+    assert.equal(stack().length, 1);
+    await ask('DELETE_THIS');
     assert.equal(stack().length, 2);
     const userBoundaries = stack();
     await current.session.sendCustomMessage({ customType: 'fixture-report', content: 'AUTOMATIC_TAINT', display: false }, { triggerTurn: true });
@@ -101,6 +122,11 @@ for (const local of [false, true]) test(`/backtrack restores the full ${local ? 
     await current.newSession({ setup: async manager => { manager.appendCustomEntry('optchat.profile', { name: ref }); } });
     await ask('AFTER_REOPEN');
     assert.doesNotMatch(sent.at(-1)!, /CLEAN_FUTURE|MUST_NOT_LEAK/);
+    // A failed background receipt must be visible and block the next send.
+    const broken = t.mock.method(Inbox.prototype, 'recordAsync', async () => { throw new Error('fixture disk full'); }, { times: 1 });
+    await ask('FAIL_SAVE'); broken.mock.restore();
+    assert.ok(notes.some(note => note.includes('fixture disk full')));
+    const count = sent.length; await ask('BLOCK_AFTER_ERROR'); assert.equal(sent.length, count);
     assert.deepEqual(errors, []);
   } finally {
     await host?.dispose();

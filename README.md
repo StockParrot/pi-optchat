@@ -112,9 +112,16 @@ out normally. Older builds cannot read the new index. This is not secure deletio
 a pack stays on disk while any saved state still needs a block in it.
 
 The live owner uses one persistence worker for memory writes, input receipts,
-usage and limits. Text remains readable while a write is pending. A slow disk can
-still delay sending an input: both checkpoint and input journal must be durable
-before delivery. Ordinary offline FileStore callers remain synchronous.
+usage and limits. Text remains readable while a write is pending. Ordinary offline FileStore callers remain synchronous.
+
+By default, a text prompt entered in an idle main TUI starts its first model
+request while the worker saves the checkpoint and original input. **If Pi crashes
+while the pending status is visible, a prompt already sent to the provider may
+be missing from memory or lack a save point.** A save error stops further sends
+in that session; check the history before retrying. Later message commits and
+turn completion can still wait for disk. Steering, image inputs and noninteractive
+runs wait for both saves before delivery. Launch with `OPTCHAT_INPUT_MODE=hybrid pi`
+to require that behavior for all prompts.
 
 Use `/backtrack` in the original main interactive Pi window, after stopping the main
 run and finishing/stopping subagents. `/backtrack 2` or `3` goes further back.

@@ -23,3 +23,9 @@ Measured HDD stalls justify a second exception in the live profile only:
 limits share the existing worker. Preserve offline synchronous APIs, receipt
 ordering, report delivery across aborts and profile shutdown barriers. Preserve
 incremental v2 manifests/packs, legacy gzip reading and `test/hybrid.test.ts`.
+
+For an idle, text-only TUI input the default is aggressive: allow first inference
+before durable acknowledgement, not profile writes before the cut. Keep the
+pending status, failure handling, one-turn bound, and the blocked-capture test in
+`test/backtrack-integration.test.ts`. `OPTCHAT_INPUT_MODE=hybrid` opts back into
+durable-before-send. Steering, image inputs and noninteractive use stay ordered.
