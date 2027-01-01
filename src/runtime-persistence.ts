@@ -1,5 +1,5 @@
-/** Async entry points for our local features only. Inherited OptChat persistence
- * stays unchanged for upstream parity; the worker reuses the same crash-safe
+/** Async entry points for profile management. The live store uses the same
+ * worker directly. The worker reuses the same crash-safe
  * backtrack algorithms without running their disk/compression work on Pi's loop. */
 import { persistence } from './persistence.ts';
 import { dataHome, type ProfileConfig, type ConfigPatch } from './profiles.ts';

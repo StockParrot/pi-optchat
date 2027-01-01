@@ -102,7 +102,7 @@ export function cleanTitle(raw: string) {
 
 /** One in-flight title per conversation, independent of the socket carrying the conversation itself. */
 export function createWindowTitler(children: Children, registry: ModelRegistry, choice: () => ModelChoice,
-  usage: (message: AssistantMessage) => void, directory: string) {
+  usage: (message: AssistantMessage) => unknown, directory: string) {
   const pending = new Set<string>();
   return async (id: string, { mode, previousTitle }: WindowTitleOptions, disconnected: AbortSignal) => {
     const run = children.history.records.get(id);
@@ -122,7 +122,7 @@ export function createWindowTitler(children: Children, registry: ModelRegistry, 
         systemPrompt, messages: [{ role: 'user', content: text ? [{ type: 'text', text }, ...attachments] : attachments, timestamp: Date.now() }],
       }, { signal, reasoning: reasoningFor(model, 'off'), ...(!model.reasoning && { maxTokens: Math.min(512, model.maxTokens) }),
         onResponse: response => noteLimits(directory, response.headers) }).result();
-      usage(reply); noteRefusal(directory, reply.errorMessage);
+      await usage(reply); noteRefusal(directory, reply.errorMessage);
       signal.throwIfAborted();
       return reply;
     };

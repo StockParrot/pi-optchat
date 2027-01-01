@@ -667,6 +667,9 @@ test('an import started with a model override uses it across pause and resume, i
     open = true;
     await controlImport(profile, 'resume');
     await wait(async () => (await readImport(profile)).state === 'idle', 'import completion');
+    // The job publishes idle before the owner drains writes and replaces the
+    // session. Teardown must close the replacement, not race its lock acquisition.
+    await wait(() => reopens === 2, "session reopen after completion");
 
     assert.ok(calls.length > callsBeforePause, 'resumed import made further compactor calls');
     assert.ok(calls.every(c => c.model === 'import-override' && c.reasoning === 'low'), `expected every call to use override, got ${JSON.stringify(calls)}`);

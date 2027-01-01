@@ -1,3 +1,4 @@
+import { persistence } from './persistence.ts';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { record } from './core/cache.ts';
@@ -40,12 +41,38 @@ export function readLimits(directory: string): Limits | undefined {
   } catch { return undefined; }
 }
 
+// Only the live profile opts in. A burst of compactor responses replaces one
+// pending value instead of queuing an fsync per header. The current value also
+// lets a refusal update a not-yet-flushed answer without reverting its counts.
+interface LiveLimits { latest?: Limits; saving?: Promise<void> }
+const live = new Map<string, LiveLimits>();
+export function beginLimits(dir: string) { live.set(dir, { latest: readLimits(dir) }); }
+export async function endLimits(dir: string) {
+  const state = live.get(dir);
+  while (state?.saving) await state.saving;
+  live.delete(dir);
+}
+function save(dir: string, limits: Limits) {
+  const state = live.get(dir);
+  if (!state) return atomicWrite(file(dir), JSON.stringify(limits));
+  state.latest = limits;
+  if (!state.saving) state.saving = (async () => {
+    let sent: Limits | undefined;
+    while (sent !== state.latest) {
+      sent = state.latest;
+      try { await persistence('store', 'atomicWrite', file(dir), JSON.stringify(sent)); }
+      catch { /* Limits remain best effort. */ }
+    }
+    state.saving = undefined;
+  })();
+}
+
 /** Keeps the latest: `limits.json` in the profile's folder, replaced whole. Only the Pi that holds the profile calls these two,
  * and neither throws: a snapshot that cannot be saved must not fail the answer it came with. */
 export function noteLimits(directory: string, headers: Record<string, string>, now = Date.now()) {
   try {
     const limits = limitsFrom(headers, now);
-    if (limits) atomicWrite(file(directory), JSON.stringify(limits));
+    if (limits) save(directory, limits);
   } catch { /* The next answer saves it. */ }
 }
 /** Notes on the saved limits that the provider turned a request away for a rate limit, if `error` is that: Anthropic's error
@@ -54,7 +81,8 @@ export function noteLimits(directory: string, headers: Record<string, string>, n
 export function noteRefusal(directory: string, error: string | undefined, now = Date.now()) {
   if (!error?.includes('rate_limit_error')) return;
   try {
-    const limits = readLimits(directory);
-    if (limits) atomicWrite(file(directory), JSON.stringify({ ...limits, refused: new Date(now).toISOString() } satisfies Limits));
+    const state = live.get(directory);
+    const limits = state ? state.latest : readLimits(directory);
+    if (limits) save(directory, { ...limits, refused: new Date(now).toISOString() });
   } catch { /* As above. */ }
 }

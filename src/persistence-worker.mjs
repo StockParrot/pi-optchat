@@ -1,5 +1,5 @@
 // A real Node worker, not a promise around blocking work. Only our local feature
-// jobs live here: the upstream memory/journal/Settings mechanisms stay intact.
+// jobs live here, including durability barriers for the live file store.
 import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
@@ -22,6 +22,7 @@ registerHooks({
 // Abandoned commands cannot retain an unbounded collection of full profiles.
 const plans = new Map();
 const allowed = {
+  store: ['atomicWrite', 'appendChecked', 'appendJson', 'appendBatch'],
   backtrack: ['snapshotBacktrack', 'prepareBacktrack', 'restoreBacktrack', 'recoverBacktrack'],
   profiles: ['completeConfig', 'patchConfigFile', 'saveConfigPatch'],
   'local-profile': ['ensureLocalProfile'],

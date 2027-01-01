@@ -28,7 +28,7 @@ test('three full snapshots retain binary images, empty generations, summaries an
       put(dir, `${generation}/main/day.jsonl`, `after user ${turn}`);
     }
     assert.equal(index(dir).length, 3);
-    assert.equal(readdirSync(join(dir, '.backtrack')).filter(name => name.endsWith('.json.gz')).length, 3);
+    assert.ok(readdirSync(join(dir, '.backtrack')).some(name => name.endsWith('.pack')));
     const plan = prepareBacktrack(dir, 3);
     assert.equal(plan.snapshot.input, 'user 2');
     assert.ok(!JSON.stringify(plan.snapshot).includes('.backtrack'), 'no recursive archive copies');
@@ -89,6 +89,11 @@ test('bad counts, corrupt archives and unsafe paths leave live memory unchanged'
     for (const count of [0, 4, 1.5, NaN]) assert.throws(() => prepareBacktrack(dir, count), /Use \/backtrack/);
     assert.throws(() => prepareBacktrack(dir), /Only 0/);
     snapshotBacktrack(dir, 'one');
+    // Install the gzip format from older releases and exercise its validation too.
+    const old = prepareBacktrack(dir).snapshot, id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    put(dir, `.backtrack/${id}.json.gz`, gzipSync(JSON.stringify(old)));
+    put(dir, ".backtrack/index.json", JSON.stringify([id]));
+    assert.deepEqual(prepareBacktrack(dir).snapshot, old);
     const archive = join(dir, '.backtrack', `${index(dir)[0]}.json.gz`);
     const bytes = readFileSync(archive);
     for (const path of ['../escape', '/absolute', '.git/HEAD', '.backtrack/index.json', 'a/../../escape', 'usage.jsonl', 'bad\\path', 'C:/escape']) {

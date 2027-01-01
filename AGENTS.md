@@ -14,6 +14,12 @@ as failure and concurrency behavior.
 
 Keep inherited upstream persistence behavior for parity unless a concrete need
 justifies an explicit exception. Do not turn this policy into a broad rewrite of
-upstream memory/journals/usage storage. The authorized exception is model/Settings
+upstream memory/journals/usage storage. One authorized exception is model/Settings
 saving: rapid selections should return UI focus immediately, queue durable saves
 in order, distinguish saving from saved, and report failures.
+
+Measured HDD stalls justify a second exception in the live profile only:
+`FileStore.live()`, asynchronous Inbox receipts, batched usage and coalesced
+limits share the existing worker. Preserve offline synchronous APIs, receipt
+ordering, report delivery across aborts and profile shutdown barriers. Preserve
+incremental v2 manifests/packs, legacy gzip reading and `test/hybrid.test.ts`.

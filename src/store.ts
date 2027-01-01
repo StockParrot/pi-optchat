@@ -1,3 +1,4 @@
+import { persistence } from './persistence.ts';
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isEntry, isSummary, type Entry, type Part, type Summary } from './core/memory.ts';
@@ -51,12 +52,15 @@ const otherWriter = (file: string) => new Error(`Another process wrote ${file}. 
 /** With `size`, refuses to append unless the file still has that size. A last line left without its newline is ended first. A write
  * cut short is truncated away before the error is thrown. Returns the new size. */
 export function appendJson(file: string, value: unknown, size?: number) {
+  return appendBatch(file, [value], size);
+}
+export function appendBatch(file: string, values: unknown[], size?: number) {
   const fd = openSync(file, 'a+', 0o600);
   try {
     const length = fstatSync(fd).size, last = Buffer.alloc(1);
     if (size !== undefined && length !== size) throw otherWriter(file);
     const torn = length > 0 && readSync(fd, last, 0, 1, length - 1) === 1 && last[0] !== 0x0a;
-    const data = Buffer.from((torn ? '\n' : '') + JSON.stringify(value) + '\n');
+    const data = Buffer.from((torn ? '\n' : '') + values.map(v => JSON.stringify(v)).join('\n') + '\n');
     // A cut-short write is undone, so the file keeps the size the caller checks against. Windows refuses to truncate through an
     // append handle, so this goes by path; if the undo fails too, the write's own error is still the one thrown.
     try { if (writeSync(fd, data) !== data.length) throw new Error(`Incomplete write: ${file}`); }
@@ -206,9 +210,26 @@ export class FileStore implements Store {
     this.lastSeenBytes.set(file, appendJson(file, entry, this.lastSeenBytes.get(file) ?? 0));
     this.texts[entry.i] = entry.text;
   }
-  private checkLog(next: string) {
-    const main = dirname(next), names = logs(main);
-    if (names.length !== this.lastSeenBytes.size || names.some(n => statSync(join(main, n)).size !== this.lastSeenBytes.get(join(main, n)))) throw otherWriter(next);
+  private checkLog(next: string) { checkLog(next, this.lastSeenBytes); }
+  /** The live harness uses Memory's existing ordered queue and unsaved-text
+   * overlay. Do not duplicate the transcript or send it to a second FileStore.
+   * Only the current write crosses the worker boundary. */
+  live(): Store {
+    return {
+      load: () => this.load(), text: i => this.text(i), summary: part => this.summary(part), image: name => this.image(name),
+      append: async entry => {
+        const file = join(this.directory, 'main', `${localDay()}.jsonl`);
+        const size = await persistence<number>('store', 'appendChecked', file, entry, this.lastSeenBytes.get(file),
+          this.lastSeenBytes.has(file) ? undefined : this.lastSeenBytes);
+        this.lastSeenBytes.set(file, size); this.texts[entry.i] = entry.text;
+      },
+      appendNode: async node => {
+        await persistence('store', 'appendJson', join(this.directory, 'tree', `${localDay()}.jsonl`), node);
+        this.summaries.set(`${node.l}:${node.i}`, node.text);
+      },
+      saveView: view => persistence('store', 'atomicWrite', join(this.directory, 'view.json'), view),
+      putImage: (name, mime, data) => persistence('store', 'atomicWrite', join(this.directory, 'images', `${name}.${EXTENSIONS[mime]}`), data),
+    };
   }
   appendNode(node: Summary): undefined { appendJson(join(this.directory, 'tree', `${localDay()}.jsonl`), node); this.summaries.set(`${node.l}:${node.i}`, node.text); }
   saveView(view: string): undefined { atomicWrite(join(this.directory, 'view.json'), view); }
@@ -328,4 +349,13 @@ export function fingerprint(directory: string) {
   const sizes = ['main', 'tree'].flatMap(sub => logs(join(directory, sub)).map(name => `${sub}/${name}:${statSync(join(directory, sub, name)).size}`));
   const view = statSync(join(directory, 'view.json'), { throwIfNoEntry: false });
   return [...sizes, `view:${view?.ino}:${view?.mtimeMs}`].join('|');
+}
+
+function checkLog(next: string, seen: Map<string, number>) {
+  const main = dirname(next), names = logs(main);
+  if (names.length !== seen.size || names.some(n => statSync(join(main, n)).size !== seen.get(join(main, n)))) throw otherWriter(next);
+}
+export function appendChecked(file: string, entry: Entry, size?: number, seen?: Map<string, number>) {
+  if (seen) checkLog(file, seen);
+  return appendJson(file, entry, size ?? 0);
 }

@@ -1,4 +1,5 @@
-// Three compressed, full-profile save points, captured before real user inputs.
+// Three logical full save points, sharing immutable compressed blocks.
+import { captureBlocks, manifest, seal, unpack, validId, type Manifest } from './backtrack-blocks.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,14 +18,15 @@ interface Snapshot {
   directories: string[];
   files: { path: string; data: string }[];
 }
-export interface BacktrackPlan { snapshot: Snapshot; keep: string[] }
+type Point = string | Manifest; // Existing v1 gzip IDs age out naturally.
+export interface BacktrackPlan { snapshot: Snapshot; keep: Point[] }
 const history = (dir: string) => join(dir, HISTORY);
-const validId = (id: unknown): id is string => typeof id === 'string' && /^[a-f0-9-]{36}$/.test(id);
-function stack(dir: string): string[] {
+const point = (v: unknown): v is Point => validId(v) || manifest(v);
+function stack(dir: string): Point[] {
   const file = join(history(dir), 'index.json');
   if (!existsSync(file)) return [];
   const saved: unknown = JSON.parse(readFileSync(file, 'utf8'));
-  if (!Array.isArray(saved) || saved.length > 3 || !saved.every(validId) || new Set(saved).size !== saved.length) throw new Error('Invalid backtrack index.');
+  if (!Array.isArray(saved) || saved.length > 3 || !saved.every(point) || new Set(saved.map(p => typeof p === 'string' ? p : p.id)).size !== saved.length) throw new Error('Invalid backtrack index.');
   return saved;
 }
 // Archives are local persisted data, still checked before any destructive work:
@@ -68,28 +70,36 @@ function entries(dir: string) {
   };
   walk(''); return { directories, files };
 }
-function saveStack(dir: string, keep: string[]) {
+function saveStack(dir: string, keep: Point[]) {
   atomicWrite(join(history(dir), 'index.json'), JSON.stringify(keep));
   // Publish the new index first: a crash can leave an orphan, never a dangling pointer.
-  for (const name of readdirSync(history(dir))) if (name.endsWith('.json.gz') && validId(name.slice(0, -8)) && !keep.includes(name.slice(0, -8)))
-    rmSync(join(history(dir), name));
+  const live = new Set<string>();
+  for (const p of keep) if (typeof p !== 'string') for (const file of p.files) for (const block of file.blocks) live.add(block.pack);
+  for (const name of readdirSync(history(dir))) {
+    const obsolete = name.endsWith('.pack') && validId(name.slice(0, -5)) && !live.has(name.slice(0, -5));
+    const legacy = name.endsWith('.json.gz') && validId(name.slice(0, -8)) && !keep.includes(name.slice(0, -8));
+    if (obsolete || legacy) rmSync(join(history(dir), name));
+  }
 }
 /** Synchronous implementation for offline callers and the persistence worker.
  * The live harness must use snapshotBacktrackAsync under its SnapshotGuard. */
 export function snapshotBacktrack(dir: string, input: string, childrenActive = false) {
   if (existsSync(join(history(dir), 'restore.gz'))) throw new Error('A backtrack restore is pending; restart Pi to finish it.');
   const previous = stack(dir), contents = entries(dir), id = randomUUID();
-  const snapshot: Snapshot = { version: 1, input, childrenActive, directories: contents.directories,
-    files: contents.files.map(path => ({ path, data: readFileSync(join(dir, path)).toString('base64') })) };
-  atomicWrite(join(history(dir), `${id}.json.gz`), gzipSync(JSON.stringify(snapshot)));
-  saveStack(dir, [...previous.slice(-2), id]);
+  mkdirSync(history(dir), { recursive: true, mode: 0o700 });
+  const last = previous.at(-1);
+  const blocks = captureBlocks(dir, history(dir), contents.files, typeof last === 'string' ? undefined : last);
+  saveStack(dir, [...previous.slice(-2), seal({ version: 2, id, input, childrenActive, directories: contents.directories, ...blocks })]);
 }
 /** Read and validate the chosen state before closing any live resources. */
 export function prepareBacktrack(dir: string, turns = 1): BacktrackPlan {
   if (!Number.isInteger(turns) || turns < 1 || turns > 3) throw new Error('Use /backtrack [1|2|3].');
   const saved = stack(dir), at = saved.length - turns;
   if (at < 0) throw new Error(`Only ${saved.length} backtrack snapshot(s) available. Snapshots start with messages sent after this feature was installed.`);
-  const snapshot = readSnapshot(JSON.parse(gunzipSync(readFileSync(join(history(dir), `${saved[at]}.json.gz`))).toString('utf8')));
+  const p = saved[at];
+  const snapshot = readSnapshot(typeof p === 'string'
+    ? JSON.parse(gunzipSync(readFileSync(join(history(dir), `${p}.json.gz`))).toString('utf8'))
+    : { version: 1, input: p.input, childrenActive: p.childrenActive, directories: p.directories, files: p.files.map(file => unpack(history(dir), file)) });
   if (snapshot.childrenActive) throw new Error('That save point had active subagents. Choose a save point without active subagents.');
   return { snapshot, keep: saved.slice(0, at) };
 }
@@ -104,7 +114,7 @@ export function recoverBacktrack(dir: string) {
   const journal = join(history(dir), 'restore.gz');
   if (!existsSync(journal)) return;
   const saved: unknown = JSON.parse(gunzipSync(readFileSync(journal)).toString('utf8'));
-  if (!record(saved) || !Array.isArray(saved.keep) || saved.keep.length > 3 || !saved.keep.every(validId)) throw new Error('Invalid backtrack restore journal.');
+  if (!record(saved) || !Array.isArray(saved.keep) || saved.keep.length > 3 || !saved.keep.every(point)) throw new Error('Invalid backtrack restore journal.');
   const snapshot = readSnapshot(saved.snapshot);
   entries(dir);
   // The profile directory itself stays put: its lock and window sockets must not

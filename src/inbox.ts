@@ -1,3 +1,4 @@
+import { persistence } from './persistence.ts';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -21,6 +22,49 @@ export class Inbox {
       throw new Error('Invalid pending input journal.');
     this.items = saved;
   }
+  // The live path commits a replacement before exposing its new state. Serialize
+  // arrivals, acknowledgements and recovery even when Pi delivers steering input.
+  private tail = Promise.resolve();
+  private ordered<T>(work: () => Promise<T>) {
+    const result = this.tail.then(work);
+    this.tail = result.then(() => {}, () => {});
+    return result;
+  }
+  private async commit(items: Arrival[]) {
+    await persistence('store', 'atomicWrite', this.file, JSON.stringify(items));
+    this.items = items;
+  }
+  recordAsync(text: string, queued = false) {
+    return this.ordered(async () => {
+      const item = { id: randomUUID(), text, date: new Date().toISOString() };
+      await this.commit([...this.items, item]);
+      if (queued) this.queued.add(item.id);
+      return item.id;
+    });
+  }
+  acknowledgeAsync(id: string) {
+    return this.ordered(async () => {
+      await this.commit(this.items.filter(i => i.id !== id));
+      this.claimed.delete(id); this.queued.delete(id);
+    });
+  }
+  dropReturnedAsync() {
+    return this.ordered(async () => {
+      const kept = this.items.filter(i => !this.queued.has(i.id) || this.claimed.has(i.id));
+      if (kept.length !== this.items.length) await this.commit(kept);
+      this.queued.clear();
+    });
+  }
+  recoverAsync(memory: Memory) {
+    return this.ordered(async () => {
+      if (!this.items.length) return 0;
+      const count = this.replay(memory);
+      // Never retire a receipt on the strength of an in-RAM append alone.
+      await memory.flushWrites(); await this.commit([]);
+      this.claimed.clear(); this.queued.clear(); return count;
+    });
+  }
+  drain() { return this.tail; }
   private save() { atomicWrite(this.file, JSON.stringify(this.items)); }
   record(text: string, queued = false) {
     const item = { id: randomUUID(), text, date: new Date().toISOString() };
@@ -58,12 +102,16 @@ export class Inbox {
   acknowledge(id: string) {
     this.items = this.items.filter(i => i.id !== id); this.claimed.delete(id); this.save();
   }
-  recover(memory: Memory) {
+  private replay(memory: Memory) {
     let count = 0;
     const receipts = new Set(memory.root.map(e => e.receipt));
     for (const item of this.items) {
       if (!receipts.has(item.id)) { memory.append('user', item.text, item.date, item.id); count++; }
     }
+    return count;
+  }
+  recover(memory: Memory) {
+    const count = this.replay(memory);
     this.items = []; this.claimed.clear(); this.queued.clear(); this.save(); return count;
   }
 }

@@ -98,11 +98,23 @@ Details, errors and join rules: [docs/connected-windows.md](docs/connected-windo
 
 ### Backtrack (local feature)
 
-Before each real user input, OptChat saves a gzip-compressed full-profile snapshot
+Before each real user input, OptChat saves an incremental full-profile checkpoint
 under that profile's `.backtrack/`. It retains the latest three input boundaries,
 including inputs sent while a run is in progress. Slash commands and internal
 subagent reports don't consume save points. Snapshots persist across restarts;
 messages sent before installing this feature have no save point.
+
+The first checkpoint reads the profile in 256 KiB blocks. Later checkpoints reuse
+unchanged files and matching blocks from changed files. New blocks are compressed
+into private packs; the atomic index describes each complete state. Keep the whole
+`.backtrack/` directory together. Old gzip snapshots remain readable and rotate
+out normally. Older builds cannot read the new index. This is not secure deletion:
+a pack stays on disk while any saved state still needs a block in it.
+
+The live owner uses one persistence worker for memory writes, input receipts,
+usage and limits. Text remains readable while a write is pending. A slow disk can
+still delay sending an input: both checkpoint and input journal must be durable
+before delivery. Ordinary offline FileStore callers remain synchronous.
 
 Use `/backtrack` in the original main interactive Pi window, after stopping the main
 run and finishing/stopping subagents. `/backtrack 2` or `3` goes further back.

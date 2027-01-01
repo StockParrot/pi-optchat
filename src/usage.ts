@@ -1,3 +1,4 @@
+import { persistence } from './persistence.ts';
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, closeSync, openSync, readSync } from 'node:fs';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
@@ -13,18 +14,36 @@ export class UsageLedger {
   private readonly ids: Set<string>;
   private readonly cursors = new Map<string, number>();
   private readonly file: string;
-  constructor(directory: string) {
+  // The ledger already owns these entries. A cursor, not an unbounded queue
+  // of cloned worker messages, tracks the unsaved suffix during slow fsyncs.
+  private written = 0;
+  private saving?: Promise<void>;
+  constructor(directory: string, private readonly warn?: (message: string) => void) {
     this.file = usageFile(directory);
     const { entries, ids, invalid, torn } = loadUsage(directory, true);
     this.entries = entries; this.ids = ids; this.invalid = invalid;
+    this.written = entries.length;
     if (torn) appendFileSync(this.file, '\n');
   }
   get warnings() { return usageWarnings(this.invalid); }
   add(entry: UsageEntry) {
     if (!validEntry(entry)) { this.invalid++; return; }
     if (entry.id && this.ids.has(entry.id)) return;
-    appendJson(this.file, entry);
+    if (!this.warn) appendJson(this.file, entry);
     this.entries.push(entry); if (entry.id) this.ids.add(entry.id);
+    if (this.warn && !this.saving) void this.flush().catch(error => this.warn?.(`Could not save usage: ${error}`));
+  }
+  async flush() {
+    if (!this.warn) return;
+    while (this.written < this.entries.length) {
+      this.saving ??= this.writeBatch().finally(() => { this.saving = undefined; });
+      await this.saving;
+    }
+  }
+  private async writeBatch() {
+    const batch = this.entries.slice(this.written, this.written + 64);
+    await persistence('store', 'appendBatch', this.file, batch);
+    this.written += batch.length;
   }
   compression(message: AssistantMessage, role: 'compactor' | 'import', session: string) {
     this.add({ id: randomUUID(), date: new Date().toISOString(), role, session, provider: message.provider, model: message.model, usage: message.usage });

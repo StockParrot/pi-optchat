@@ -10,7 +10,7 @@ import { serveHome } from './remote/home.ts';
 import { serveWorker } from './remote/worker.ts';
 import { computerTool } from './computer-session.ts';
 import { Memory } from './memory.ts';
-import { storeFor } from './store.ts';
+import { FileStore, storeFor } from './store.ts';
 import { createCompressor } from './compactor.ts';
 import { createProfile, describeOwner, holdProfile, isWindows, lastProfile, listProfiles, loadConfig, memoryDirectory, profilePath, readInstructions, type ModelChoice, rememberProfile, saveInstructions, ProfileBusyError, type ConfigPatch, type ProfileConfig } from './profiles.ts';
 import { allowSearch, CONTINUITY, IMPORT_GUIDANCE, SEARCH_DOC, TURN_REFRESHED, VIEW_DOC } from './core/prompts.ts';
@@ -37,7 +37,7 @@ import { SnapshotGuard } from './snapshot-guard.ts';
 import { pendingImport, prepareImport, runImport, discardImport, type ImportJob, type ImportProgress } from './import/job.ts';
 import { parseSelection, stageSelection } from './import/plan.ts';
 import { chooseImport, showProgress } from './import/ui.ts';
-import { noteLimits, noteRefusal } from './limits.ts';
+import { beginLimits, endLimits, noteLimits, noteRefusal } from './limits.ts';
 import { UsageLedger } from './usage.ts';
 import { agentLabel, oneLine, showInspector, type InspectorPage } from './inspector.ts';
 import { showAgentView } from './agent-view.ts';
@@ -228,10 +228,10 @@ export default function optchat(pi: ExtensionAPI) {
         const receipt = receipts.get(message);
         logMessage(active.memory, message, receipt); logged++;
         await active.memory.flushWrites();
-        await a.snapshots.mutate(() => {
+        await a.snapshots.mutate(async () => {
           if (active !== a) return;
           if (receipt?.startsWith(REPORT_RECEIPT)) a.reports.acknowledge(receipt);
-          else if (receipt) a.inbox.acknowledge(receipt);
+          else if (receipt) await a.inbox.acknowledgeAsync(receipt);
           receipts.delete(message);
         });
       }
@@ -249,7 +249,15 @@ export default function optchat(pi: ExtensionAPI) {
   const deliverReport = async (text: string, options?: ReportOptions) => {
     const { reports, memory, snapshots } = required();
     const report = await snapshots.mutate(() => reports.record(text, memory, options));
-    if (report && !stopping) sendReport(reports, report);
+    // Do not steer into the middle of an unfinished message commit. Pi may
+    // otherwise consume the steer after an abort, without ever sending it.
+    // Yield through the end of this event-loop turn so Pi can finish its
+    // synchronous steering poll after our message_end handler returns.
+    if (!idle()) {
+      await flushing;
+      await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    if (report && !stopping && active?.reports === reports) sendReport(reports, report);
   };
   const stop = async (beforeUnlock?: () => void | Promise<void>) => {
     stopping = true;
@@ -270,14 +278,22 @@ export default function optchat(pi: ExtensionAPI) {
       await closeHome?.(); closeHome = undefined;
       await closeWindows?.(); closeWindows = undefined;
       await recovery;
-      await old.children.close(); await flush(); if (!pendingImport(old.dir)) old.inbox.recover(old.memory);
+      await old.children.close(); await flush(); if (!pendingImport(old.dir)) await old.inbox.recoverAsync(old.memory);
       // No checkpoint here: a host may kill Pi a second after asking it to stop (#220). The next turn's checkpoint commits what this wrote.
       await old.memory.close(); await checkpoints; await flushConfig(old.config);
       // A rewind replaces files only after every writer has closed, but while
       // this process still owns the profile lock. Shutdown must not flush later.
+      // Detach before the last drain: turn_end may arrive while unlock awaits
+      // the socket close. It must never start a write under the next owner.
+      active = undefined;
+      await old.inbox.drain(); await old.usage.flush(); await endLimits(old.dir);
       await beforeUnlock?.();
     } finally {
-      await old.memory.close(); await flushConfig(old.config); await old.unlock(); active = undefined;
+      active = undefined;
+      await old.memory.close(); await flushConfig(old.config); await old.inbox.drain();
+      await endLimits(old.dir);
+      try { await old.usage.flush(); } catch (error) { console.error('Could not save usage:', error); }
+      await old.unlock();
       run = []; previous = []; logged = 0; keep = 0; view = undefined; runStarted = false; receipts.clear(); idle = () => true;
       untitle?.(); untitle = undefined; title.clear(); working = false;
       unstatus?.(); unstatus = undefined;
@@ -324,22 +340,24 @@ export default function optchat(pi: ExtensionAPI) {
     if (active?.ref === ref && active.session === ctx.sessionManager.getSessionId()) { await restoreMain(ctx, active); showTitle(ctx); status(ctx); return; }
     const name = loadConfig(dir).profileName ?? ref;
     const unlock = await holdProfile(storeFor(dir), dir, name, describeOwner({ profile: name, pid: process.pid, host: hostname(), cwd: ctx.cwd }), warning => ctx.ui.notify(warning, 'warning'));
+    let openingUsage: UsageLedger | undefined;
     let openingMemory: Memory | undefined;
     try {
       await recoverBacktrack(dir);
       const config = await completeConfig(dir);
+      beginLimits(dir);
       const snapshots = new SnapshotGuard();
       const sessionId = ctx.sessionManager.getSessionId();
-      const usage = new UsageLedger(dir);
+      const usage = openingUsage = new UsageLedger(dir, warning => ctx.ui.notify(warning, 'error'));
       const account = (message: AssistantMessage) => usage.compression(message, 'compactor', sessionId);
       usage.backfill(ctx.sessionManager.getEntries(), sessionId);
       const reports = new PendingReports(dir);
       const memory = await Memory.open(memoryDirectory(dir), createCompressor(ctx.modelRegistry, () => config.compactor, {
         onUsage: account, limits: dir, accepted: () => config.summaryAcceptBytes,
-      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, store: snapshots.store(storeFor(memoryDirectory(dir), warning => ctx.ui.notify(warning, 'error'))) });
+      }), { warn: warning => ctx.ui.notify(warning, 'error'), jobs: config.jobs, store: snapshots.store(new FileStore(memoryDirectory(dir), warning => ctx.ui.notify(warning, 'error')).live()) });
       openingMemory = memory;
       const inbox = new Inbox(dir);
-      const recovered = pendingImport(dir) ? 0 : inbox.recover(memory);
+      const recovered = pendingImport(dir) ? 0 : await inbox.recoverAsync(memory);
       if (recovered) ctx.ui.notify(`Recovered ${recovered} unanswered inputs into ${name}'s memory. Ask to continue them when ready.`, 'info');
       // Older app owners recognize only the original handoff heading. TUI and other RPC hosts need no compatibility label.
       const legacy = ctx.mode === 'rpc' && pi.getFlag('optchat-connect') === 'off' && launch.appendSystemPrompt?.length
@@ -357,7 +375,7 @@ export default function optchat(pi: ExtensionAPI) {
       // A one-shot run (`pi -p`, JSON) exits after its own prompt, which would end every conversation connected to it.
       if (ctx.mode !== 'print' && ctx.mode !== 'json') closeWindows = await serveWindows(dir, children, () => !stopping && !snapshots.capturing && !importing && !pendingImport(dir), deliverReport, {
         configure: patch => configure(ctx, patch),
-        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, account, dir),
+        generateTitle: createWindowTitler(children, ctx.modelRegistry, () => config.compactor, async message => { account(message); await usage.flush(); }, dir),
         importer: (action, text) => { const reply = importFromApp(ctx, action, text); replying.add(reply); return reply; },
       });
       if (ctx.mode === 'tui' || ctx.mode === 'rpc') closeHome = await serveHome(dir, children, () => !stopping && !snapshots.capturing && !importing && !pendingImport(dir), text => ctx.ui.notify(text, 'error'));
@@ -390,7 +408,8 @@ export default function optchat(pi: ExtensionAPI) {
         await active.children.close(); active = undefined;
       }
       await openingMemory?.close();
-      await unlock(); throw error;
+      await endLimits(dir);
+      try { await openingUsage?.flush(); } finally { await unlock(); } throw error;
     }
   };
 
@@ -581,7 +600,7 @@ export default function optchat(pi: ExtensionAPI) {
           ctx.ui.setStatus('optchat.snapshot', 'Saving backtrack…');
           try {
             await snapshotBacktrack(a.dir, event.text, a.children.active || a.children.remoteActive);
-            a.inbox.record(event.text, event.streamingBehavior !== undefined);
+            await a.inbox.recordAsync(event.text, event.streamingBehavior !== undefined);
           } finally { ctx.ui.setStatus('optchat.snapshot', undefined); }
         });
         if (stopping || active !== a) return { action: 'handled' };
@@ -644,7 +663,7 @@ export default function optchat(pi: ExtensionAPI) {
           const typed = typedText(message.content), skills = parseSkillBlocks(typed.bare);
           let receipt = active.inbox.claim(typed.text) ?? active.inbox.claim(typed.bare)
             ?? (skills ? active.inbox.claimSkillBlocks(skills.names, skills.body) : undefined);
-          if (!receipt) await a.snapshots.mutate(() => { a.inbox.record(text); receipt = a.inbox.claim(text); });
+          if (!receipt) await a.snapshots.mutate(async () => { await a.inbox.recordAsync(text); receipt = a.inbox.claim(text); });
           if (receipt) receipts.set(message, receipt);
         }
       } catch (error) { ctx.abort(); fault = errorText(error); ctx.ui.notify(fault, 'error'); }
@@ -719,7 +738,8 @@ export default function optchat(pi: ExtensionAPI) {
   });
   pi.on('agent_settled', async (_event, ctx) => {
     collectUsage(ctx);
-    try { await flush(); active?.inbox.dropReturned(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+    try { await flush(); await active?.inbox.dropReturnedAsync(); } catch (error) { fault = errorText(error); ctx.ui.notify(fault, 'error'); }
+    try { await active?.usage.flush(); } catch (error) { ctx.ui.notify(`Could not save usage: ${errorText(error)}`, 'error'); }
     // A report steered into this run that never reached it (Esc or a dequeue cleared Pi's queue) is sent again, now as its own turn.
     if (active && !fault && !stopping) for (const r of active.reports.steered) sendReport(active.reports, r);
     if (runStarted) pi.appendEntry(RUN_BOUNDARY, { state: 'end' });
@@ -870,7 +890,7 @@ export default function optchat(pi: ExtensionAPI) {
       } else {
         if (plan.model) checkModel(ctx, 'import model', plan.model);
         signal.throwIfAborted();
-        await flush(); a.inbox.recover(a.memory); await checkpoints; await a.memory.close(); closed = true;
+        await flush(); await a.inbox.recoverAsync(a.memory); await checkpoints; await a.memory.close(); closed = true;
         signal.throwIfAborted();
         job = prepareImport(a.dir, a.memory, plan.entries, plan.mode, plan.skipped, plan.model);
       }
